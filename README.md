@@ -13,7 +13,7 @@ Today, metadata processing within a rank is largely serialized by `mds_lock`, wh
 | Milestone | Status |
 |---|---|
 | G0–G4 (workplan) | **Closed** on local fs `a`; evidence [`current/g0-g4-closeout.md`](current/g0-g4-closeout.md) |
-| Serving path | One MDS rank, one root shard, `rmds.wal.0.0`; commit [`a3d8655`](https://github.com/salieri11/rust-mds/commit/a3d8655) |
+| Serving path | Read-only over the Ceph on-disk format, the only format. The private `rmds.*` store is removed (2026-11-29, [`current/ceph-ondisk-compat.md`](current/ceph-ondisk-compat.md)) |
 | G5 | Passed 2026-11-16 — concurrency proof, WAL append fixture, stream receipts (`current/g5-concurrency.md`) |
 | G6+ | Not started — multi-rank |
 | Deferred | G3 follow-ups ([`current/g3-follow-up.md`](current/g3-follow-up.md)), October E1/wire/fault reviews, msgr2 (M0b) |

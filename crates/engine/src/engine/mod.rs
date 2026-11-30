@@ -66,10 +66,7 @@ pub struct EngineConfig {
     pub root_mode: u32,
     /// Time stamp of the root inode on a new file system.
     pub mkfs_stamp: Timestamp,
-    /// Shard this engine serves. Shard 0 owns the file system root. Another
-    /// shard owns subtrees whose naming dentry is in a parent shard.
-    pub shard: u64,
-    /// Inode-number lease of this shard.
+    /// Inode-number lease of this engine.
     pub ino_lease: InoRange,
     /// `mds_client_writeable_range_max_inc_objs`.
     pub writeable_range_max_inc_objs: u64,
@@ -101,7 +98,6 @@ impl Default for EngineConfig {
             root_gid: 0,
             root_mode: 0o755,
             mkfs_stamp: Timestamp::ZERO,
-            shard: 0,
             ino_lease: InoRange::new(RANK0_INO_START, RANK0_INO_LEN),
             writeable_range_max_inc_objs: 1024,
             export_ephemeral_random_max: 0.01,
@@ -272,8 +268,6 @@ pub struct Engine<J: Journal> {
     pub(crate) inodes: BTreeMap<Ino, Inode>,
     /// Last durable attributes. Cap updates can overlap pending records.
     committed_inodes: BTreeMap<Ino, InodeCore>,
-    /// Prepared cross-shard copies. Lookup treats them as absent.
-    incoming: BTreeSet<Ino>,
     pub(crate) sessions: BTreeMap<ClientId, Session>,
     pub(crate) ino_alloc: InoAllocator,
     pub(crate) last_cap_id: u64,
@@ -305,7 +299,6 @@ pub struct Engine<J: Journal> {
     jobs: BTreeMap<JobId, LifecycleIntent>,
     next_job_id: JobId,
     cleanup_receipts: BTreeMap<SessionKey, JournalSeq>,
-    recovery_semantics: RecoverySemantics,
     recovery_phase: RecoveryPhase,
     /// The structural seal survives later session cleanup in this attempt.
     recovery_keys: Option<BTreeSet<SessionKey>>,
@@ -376,7 +369,6 @@ impl<J: Journal> Engine<J> {
             journal,
             inodes: BTreeMap::new(),
             committed_inodes: BTreeMap::new(),
-            incoming: BTreeSet::new(),
             sessions: BTreeMap::new(),
             ino_alloc,
             last_cap_id: 0,
@@ -403,7 +395,6 @@ impl<J: Journal> Engine<J> {
             jobs: BTreeMap::new(),
             next_job_id: 1,
             cleanup_receipts: BTreeMap::new(),
-            recovery_semantics: RecoverySemantics::RetainedTargets3,
             recovery_phase: RecoveryPhase::GrantsReleased,
             recovery_keys: None,
             deferred_evals: BTreeSet::new(),
@@ -450,37 +441,6 @@ impl<J: Journal> Engine<J> {
         self.inodes.get(&ino).map(|i| &i.core)
     }
 
-    /// True when `ino` is linked into this shard and is not an incoming copy.
-    pub fn is_served(&self, ino: Ino) -> bool {
-        self.inodes.contains_key(&ino) && !self.incoming.contains(&ino)
-    }
-
-    /// Publish a prepared copy. Replay of `ShardCommit` does this itself.
-    pub fn publish_incoming(&mut self, ino: Ino) {
-        self.incoming.remove(&ino);
-    }
-
-    /// Delete a prepared copy that no participant committed.
-    pub fn discard_incoming(&mut self, ino: Ino) {
-        if self.incoming.remove(&ino) {
-            self.inodes.remove(&ino);
-            self.committed_inodes.remove(&ino);
-        }
-    }
-
-    /// Append one record and apply it. Used by the cross-shard coordinator.
-    /// A single-shard client request does not call this.
-    pub fn append_applied(&mut self, record: JournalRecord) -> Result<JournalSeq, JournalError> {
-        if self.is_failed() {
-            return Err(JournalError::Unavailable);
-        }
-        let seq = self.journal.submit(record.clone())?;
-        self.submitted_seq = seq;
-        self.durable_seq = self.journal.committed_seq();
-        self.apply_record(&record);
-        Ok(seq)
-    }
-
     /// Primary location of `ino` in the current (post-mutation) state.
     fn location_of(&self, ino: Ino) -> crate::journal::InodeLocation {
         use crate::journal::InodeLocation;
@@ -488,11 +448,6 @@ impl<J: Journal> Engine<J> {
             return InodeLocation::Root;
         }
         match self.inodes.get(&ino).and_then(|i| i.parent.as_ref()) {
-            // The parent directory belongs to another shard.
-            Some((dir, name)) if !self.inodes.contains_key(dir) => InodeLocation::SubtreeRoot {
-                dir: *dir,
-                name: name.clone(),
-            },
             Some((dir, name)) => InodeLocation::Primary {
                 dir: *dir,
                 name: name.clone(),
@@ -517,12 +472,7 @@ impl<J: Journal> Engine<J> {
 
     /// Look a name up in a directory (no caps, no waiting; for the daemon and tests).
     pub fn lookup_name(&self, dir: Ino, name: &[u8]) -> Option<Ino> {
-        let ino = self.inodes.get(&dir)?.lookup(name).map(|d| d.ino)?;
-        if self.incoming.contains(&ino) {
-            None
-        } else {
-            Some(ino)
-        }
+        self.inodes.get(&dir)?.lookup(name).map(|d| d.ino)
     }
 
     /// Resolve a path to an inode (no caps, no waiting).
@@ -706,7 +656,7 @@ impl<J: Journal> Engine<J> {
 
     /// A client session opened (or was reclaimed).
     pub fn open_session(&mut self, client: ClientId) -> Vec<Effect> {
-        if self.is_failed() || self.recovery_semantics == RecoverySemantics::Legacy2 {
+        if self.is_failed() {
             return Vec::new();
         }
         if !self.sessions.contains_key(&client) {

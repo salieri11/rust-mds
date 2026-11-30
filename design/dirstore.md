@@ -1,5 +1,7 @@
 # Rust MDS: directory-object store
 
+> **2026-11-29: there is one format, the Ceph format.** The private `rmds.*` store, its checkpoints, its stored shard records and its options are removed (`current/ceph-ondisk-compat.md`). Only the MDS is new. **This document is withdrawn.** It describes the removed store. Do not implement it.
+
 > Proposed 2026-11-25 (Igor). Implemented offline 2026-11-27; filesystem `a` converted live 2026-11-28. Multi-shard naming and subtree roots: `current/subtree-shards.md` (stage 1). Section 9 records where the code differs from sections 2–7. Replaces the full-image checkpoint of [store.md](store.md) sections 4 and 6 for the multi-core single rank. Keeps the WAL of section 3, the control object, fencing, the allocator and session ordering. Not accepted yet. Decision log row: [minimum-feature-set.md](minimum-feature-set.md) section 8.1, 2026-11-25 "C++ persistence semantics".
 
 ## 1. Goal

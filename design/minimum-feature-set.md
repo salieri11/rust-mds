@@ -1,5 +1,7 @@
 # Rust MDS: minimum feature set
 
+> **2026-11-29: there is one format, the Ceph format.** The private `rmds.*` store, its checkpoints, its stored shard records and its options are removed (`current/ceph-ondisk-compat.md`). Only the MDS is new. Every part of this document that stores a private object, record, checkpoint, stream or shard map is withdrawn. The wire and in-memory behavior stays.
+
 > Draft 3, 2026-10-28: D3, D4 and D5 revised (8.1). A top-down answer to "which features must the Rust MDS have". Derived from the [feature catalog](../mds-rust-map/features/README.md) (935 entries) under the [constraints of the reference set](../mds-rust-map/README.md#goals-and-constraints-of-the-rust-mds) and the [architecture proposal](../README.md). Every catalog entry is classified in [`minimum-feature-set.json`](minimum-feature-set.json). [`minimum-feature-set-catalog.md`](minimum-feature-set-catalog.md) shows the same data as per-area tables with the reason for each entry. Isolation and visibility rules are in [`transactions.md`](transactions.md). The shard and RADOS layout is in [`store.md`](store.md).
 
 ## 1. The rule

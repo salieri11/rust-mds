@@ -1,5 +1,7 @@
 # G3 recovery addendum: retries, grants and timers
 
+> **2026-11-29: there is one format, the Ceph format.** The private `rmds.*` store, its checkpoints, its stored shard records and its options are removed (`current/ceph-ondisk-compat.md`). Only the MDS is new. Every part of this document that stores a private object, record, checkpoint, stream or shard map is withdrawn. The wire and in-memory behavior stays.
+
 Status, 2026-10-25: **E1 CONTRACT ACCEPTED** across both independent scopes: sections 3.2–3.4 and engine/configuration joins in `current/astra-recovery-contract-review.md` (R4 closed), and sections 3.5–3.8 in `current/astra-retry-upgrade-review.md` (U1/U2 closed). Prior E2 (section 2), D6 (section 4) and matching wire REPLAY (section 3.1) acceptance remains unchanged; R1/R3 remain closed. The user-selected clean-session boundary and prospective original-target retention are accepted contract requirements, not live-upgrade authorization. This document is not implementation or gate evidence.
 
 ## 1. Fixed boundary

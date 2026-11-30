@@ -17,7 +17,6 @@ monc = { path = "../monc" }
 proto = { path = "../proto" }
 engine = { path = "../engine" }
 cephfs = { path = "../cephfs" }
-store = { path = "../store" }
 osdc = { path = "../osdc" }
 bytes.workspace = true
 anyhow.workspace = true

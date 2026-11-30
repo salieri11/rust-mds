@@ -1,26 +1,24 @@
-//! Reserved WAL slots and a pending queue. Submission encodes without I/O.
-//! Completion advances only a contiguous OSD-confirmed prefix on stream 0.
+//! Reserved journal slots and a pending queue, in memory. Completion advances
+//! only a contiguous prefix that the storage worker confirmed.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
-use denc::Bytes;
 use engine::{Journal, JournalError, JournalRecord, RecordPermit, g5_serve};
+
+/// Admission bound of one record (`JournalRecord::size_bound`).
+pub const MAX_RECORD_BYTES: usize = 1 << 20;
+/// Group commit bound: records in one write.
+const BATCH_RECORDS: usize = 64;
 
 #[derive(Debug)]
 pub struct Write {
     pub seq: u64,
-    pub body: Bytes,
+    pub record: JournalRecord,
 }
 
 pub struct DaemonJournal {
     submitted: u64,
     committed: u64,
-    trimmed: u64,
-    max_body: usize,
-    max_keys: u64,
-    /// Group commit bounds: records and framed bytes in one store append.
-    batch_records: usize,
-    batch_bytes: usize,
     /// Holds reserved but not yet submitted.
     reserved: usize,
     pipeline_depth: usize,
@@ -30,23 +28,13 @@ pub struct DaemonJournal {
     in_flight: bool,
     /// Last sequence of the batch now in flight.
     in_flight_last: u64,
-    flush_requested: bool,
-    /// Committed sequence of every stream other than 0. Stream 0 is `committed`.
-    receipts: BTreeMap<u32, u64>,
 }
 
 impl DaemonJournal {
-    pub fn closed(covered: u64, limits: &store::Limits) -> Self {
+    pub fn closed(covered: u64) -> Self {
         Self {
             submitted: covered,
             committed: covered,
-            trimmed: 0,
-            max_body: limits.max_record_bytes - store::framing::OVERHEAD,
-            max_keys: limits
-                .max_wal_keys
-                .min((limits.max_wal_bytes / limits.max_record_bytes) as u64),
-            batch_records: limits.max_batch_records.max(1),
-            batch_bytes: limits.max_batch_bytes,
             reserved: 0,
             pipeline_depth: 1,
             enabled: false,
@@ -54,8 +42,6 @@ impl DaemonJournal {
             pending: VecDeque::new(),
             in_flight: false,
             in_flight_last: 0,
-            flush_requested: false,
-            receipts: BTreeMap::new(),
         }
     }
 
@@ -76,33 +62,27 @@ impl DaemonJournal {
                 .min(usize::MAX as u64) as usize
     }
 
-    pub fn enable(&mut self, tail: u64, trimmed: u64) -> Result<(), JournalError> {
+    pub fn enable(&mut self, tail: u64) -> Result<(), JournalError> {
         if self.outstanding() > 0
             || self.in_flight
             || !self.pending.is_empty()
             || tail < self.submitted
-            || trimmed > tail
         {
             return Err(JournalError::Corrupt);
         }
         self.submitted = tail;
         self.committed = tail;
-        self.trimmed = trimmed;
         self.enabled = true;
         Ok(())
     }
 
     pub fn reserve(&mut self) -> Option<RecordPermit> {
-        if !self.enabled
-            || self.failed.is_some()
-            || self.outstanding() >= self.pipeline_depth
-            || self.submitted.saturating_sub(self.trimmed) >= self.max_keys
-        {
+        if !self.enabled || self.failed.is_some() || self.outstanding() >= self.pipeline_depth {
             return None;
         }
         self.reserved += 1;
         Some(RecordPermit {
-            max_record_bytes: self.max_body,
+            max_record_bytes: MAX_RECORD_BYTES,
         })
     }
 
@@ -122,29 +102,16 @@ impl DaemonJournal {
         Some(write)
     }
 
-    /// Group commit. Take every queued record, in order, up to the store batch
-    /// bounds, as one write. Only one batch is in flight. Records that arrive
+    /// Group commit. Take every queued record, in order, up to the batch
+    /// bound, as one write. Only one batch is in flight. Records that arrive
     /// while it is in flight form the next batch, so the batch grows with load
     /// and a lone request is not delayed.
     pub fn take_writes(&mut self) -> Vec<Write> {
         if self.in_flight || self.pending.is_empty() {
             return Vec::new();
         }
-        let mut batch = Vec::new();
-        let mut bytes = 0usize;
-        while let Some(next) = self.pending.front() {
-            let framed = next.body.len() + store::framing::OVERHEAD;
-            if !batch.is_empty()
-                && (batch.len() >= self.batch_records || bytes + framed > self.batch_bytes)
-            {
-                break;
-            }
-            bytes += framed;
-            let Some(write) = self.pending.pop_front() else {
-                break;
-            };
-            batch.push(write);
-        }
+        let count = self.pending.len().min(BATCH_RECORDS);
+        let batch: Vec<_> = self.pending.drain(..count).collect();
         if let Some(last) = batch.last() {
             self.in_flight = true;
             self.in_flight_last = last.seq;
@@ -164,7 +131,6 @@ impl DaemonJournal {
         }
         self.committed = seq;
         self.in_flight = false;
-        self.flush_requested = false;
         Ok(())
     }
 
@@ -177,58 +143,8 @@ impl DaemonJournal {
         self.enabled = false;
     }
 
-    pub fn trimmed(&mut self, through: u64) -> Result<(), JournalError> {
-        if through < self.trimmed || through > self.committed {
-            return Err(JournalError::Corrupt);
-        }
-        self.trimmed = through;
-        Ok(())
-    }
-
-    /// Stream 0 stays on `complete`. Another stream advances without it.
-    #[cfg(test)]
-    pub fn complete_stream(&mut self, stream: u32, seq: u64) -> Result<(), JournalError> {
-        if stream == 0 || self.failed.is_some() || !self.enabled {
-            return Err(if stream == 0 {
-                JournalError::Corrupt
-            } else {
-                JournalError::Unavailable
-            });
-        }
-        let current = self.receipts.get(&stream).copied().unwrap_or(0);
-        if seq != current && seq != current.saturating_add(1) {
-            return Err(JournalError::Corrupt);
-        }
-        self.receipts.insert(stream, seq);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn receipt(&self, stream: u32) -> u64 {
-        if stream == 0 {
-            self.committed
-        } else {
-            self.receipts.get(&stream).copied().unwrap_or(0)
-        }
-    }
-
-    /// Stream 0 is the scalar tail. Other streams are present only after `complete_stream`.
-    pub fn coverage(&self) -> BTreeMap<u32, u64> {
-        let mut coverage = self.receipts.clone();
-        coverage.insert(0, self.committed);
-        coverage
-    }
-
-    pub fn retained(&self) -> u64 {
-        self.submitted - self.trimmed
-    }
-
     pub fn busy(&self) -> bool {
         self.outstanding() > 0 || self.in_flight
-    }
-
-    pub fn max_keys(&self) -> u64 {
-        self.max_keys
     }
 }
 
@@ -241,11 +157,9 @@ impl Journal for DaemonJournal {
             return Err(JournalError::Capacity);
         }
         self.reserved -= 1;
-        let body = store::record::encode_record_bounded(&record, self.max_body)
-            .map_err(|_| JournalError::RecordTooLarge)?;
         let seq = self.submitted.checked_add(1).ok_or(JournalError::Corrupt)?;
         self.submitted = seq;
-        self.pending.push_back(Write { seq, body });
+        self.pending.push_back(Write { seq, record });
         Ok(seq)
     }
 
@@ -253,23 +167,23 @@ impl Journal for DaemonJournal {
         self.committed
     }
 
-    fn flush(&mut self) {
-        self.flush_requested = true;
-    }
+    fn flush(&mut self) {}
 
     fn admission_slots(&self) -> usize {
         self.pipeline_depth.saturating_sub(self.outstanding())
     }
 }
 
-/// Used only to construct the deterministic initial materialized bootstrap seed.
-/// No seed record can enter the production journal or receive a client reply.
+/// Builds the initial state of tests.
+#[cfg(test)]
 pub struct SeedJournal(u64);
+#[cfg(test)]
 impl SeedJournal {
     pub fn new() -> Self {
         Self(0)
     }
 }
+#[cfg(test)]
 impl Journal for SeedJournal {
     fn submit(&mut self, _: JournalRecord) -> Result<u64, JournalError> {
         self.0 += 1;
@@ -286,10 +200,9 @@ mod tests {
     use super::*;
     #[test]
     fn reservation_recovered_sequence_and_completion_are_not_submission() {
-        let limits = store::Limits::default();
-        let mut journal = DaemonJournal::closed(7, &limits);
+        let mut journal = DaemonJournal::closed(7);
         assert!(journal.reserve().is_none());
-        journal.enable(9, 7).unwrap();
+        journal.enable(9).unwrap();
         assert!(
             journal
                 .submit(JournalRecord::new(engine::journal::RecordKind::Setattr))
@@ -320,10 +233,9 @@ mod tests {
 
     #[test]
     fn pipeline_queues_multiple_submits_before_completion() {
-        let limits = store::Limits::default();
-        let mut journal = DaemonJournal::closed(0, &limits);
+        let mut journal = DaemonJournal::closed(0);
         journal.set_pipeline_depth(3);
-        journal.enable(0, 0).unwrap();
+        journal.enable(0).unwrap();
         let record = || JournalRecord::new(engine::journal::RecordKind::Setattr);
         for _ in 0..3 {
             journal.reserve().unwrap();
@@ -345,10 +257,9 @@ mod tests {
 
     #[test]
     fn group_commit_takes_every_queued_record_as_one_write_and_completes_together() {
-        let limits = store::Limits::default();
-        let mut journal = DaemonJournal::closed(0, &limits);
+        let mut journal = DaemonJournal::closed(0);
         journal.set_pipeline_depth(8);
-        journal.enable(0, 0).unwrap();
+        journal.enable(0).unwrap();
         let record = || JournalRecord::new(engine::journal::RecordKind::Setattr);
         for _ in 0..5 {
             journal.reserve().unwrap();
@@ -377,79 +288,20 @@ mod tests {
     }
 
     #[test]
-    fn group_commit_respects_the_record_and_byte_bounds() {
-        let limits = store::Limits {
-            max_batch_records: 2,
-            ..store::Limits::default()
-        };
-        let mut journal = DaemonJournal::closed(0, &limits);
-        journal.set_pipeline_depth(8);
-        journal.enable(0, 0).unwrap();
-        for _ in 0..5 {
-            journal.reserve().unwrap();
-            journal
-                .submit(JournalRecord::new(engine::journal::RecordKind::Setattr))
-                .unwrap();
+    fn group_commit_respects_the_record_bound() {
+        let mut journal = DaemonJournal::closed(0);
+        journal.enable(0).unwrap();
+        for seq in 1..=BATCH_RECORDS as u64 + 1 {
+            journal.pending.push_back(Write {
+                seq,
+                record: JournalRecord::new(engine::journal::RecordKind::Setattr),
+            });
+            journal.submitted = seq;
         }
-        let sizes: Vec<_> = (0..3)
-            .map(|_| {
-                let batch = journal.take_writes();
-                let last = batch.last().map(|w| w.seq).unwrap();
-                journal.complete(last).unwrap();
-                batch.len()
-            })
-            .collect();
-        assert_eq!(sizes, [2, 2, 1]);
-        let limits = store::Limits {
-            max_batch_bytes: 1,
-            ..store::Limits::default()
-        };
-        let mut journal = DaemonJournal::closed(0, &limits);
-        journal.set_pipeline_depth(8);
-        journal.enable(0, 0).unwrap();
-        for _ in 0..2 {
-            journal.reserve().unwrap();
-            journal
-                .submit(JournalRecord::new(engine::journal::RecordKind::Setattr))
-                .unwrap();
+        for expected in [BATCH_RECORDS, 1] {
+            let batch = journal.take_writes();
+            assert_eq!(batch.len(), expected);
+            journal.complete(batch.last().unwrap().seq).unwrap();
         }
-        // One record always goes, even above the byte bound, so a large record
-        // cannot stall the journal.
-        assert_eq!(journal.take_writes().len(), 1);
-    }
-
-    #[test]
-    fn a_flush_stream_receipt_does_not_complete_the_namespace_stream() {
-        use engine::concurrent::{STREAM_FLUSH, STREAM_NAMESPACE, Scheduler};
-
-        let limits = store::Limits::default();
-        let mut journal = DaemonJournal::closed(0, &limits);
-        journal.enable(0, 0).unwrap();
-        assert!(journal.complete_stream(0, 1).is_err());
-        journal.complete_stream(STREAM_FLUSH, 1).unwrap();
-        journal.complete_stream(STREAM_FLUSH, 1).unwrap();
-        assert!(journal.complete_stream(STREAM_FLUSH, 3).is_err());
-        assert_eq!(journal.committed_seq(), 0);
-        assert_eq!(journal.receipt(STREAM_FLUSH), 1);
-        let mut sched = Scheduler::new();
-        sched.submit(sched.plan_create(1, 1, b"a", 10));
-        sched.submit(sched.plan_flush(2, 50));
-        assert_eq!(sched.executing(), 2);
-        sched.journal_executing();
-        sched.pull_coverage(&journal.coverage());
-        assert!(sched.published(2));
-        assert!(!sched.published(1));
-        assert_eq!(sched.dir(1).unwrap().rfiles, 0);
-        let _permit = journal.reserve().unwrap();
-        let seq = journal
-            .submit(JournalRecord::new(engine::journal::RecordKind::Create))
-            .unwrap();
-        assert_eq!(seq, 1);
-        assert_eq!(journal.take_write().unwrap().seq, seq);
-        journal.complete(seq).unwrap();
-        sched.pull_coverage(&journal.coverage());
-        assert!(sched.published(1));
-        assert_eq!(journal.coverage().get(&STREAM_NAMESPACE), Some(&1));
-        assert_eq!(journal.coverage().get(&STREAM_FLUSH), Some(&1));
     }
 }

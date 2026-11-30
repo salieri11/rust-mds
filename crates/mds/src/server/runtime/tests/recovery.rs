@@ -945,7 +945,7 @@ fn g3_aggregate_applied_lock_limit_rejects_next_chunk_atomically() {
 
 #[tokio::test]
 async fn g3_missing_durable_key_failed_fence_retains_gather_until_closed_chain() {
-    use crate::fencing::{FenceBackend, fence};
+    use crate::fencing::fence;
     let mut f = Fixture::new();
     let old = Peer::new(10);
     f.open(42, &old);
@@ -971,8 +971,7 @@ async fn g3_missing_durable_key_failed_fence_retains_gather_until_closed_chain()
         f.sessions.get(42).is_none(),
         "missing durable key must not need a fabricated connection"
     );
-    let memory = crate::test_backend::MemoryBackend::default();
-    let mut failed = crate::test_backend::Fence::new(memory.clone());
+    let mut failed = crate::test_backend::Fence::default();
     failed.fail = true;
     assert!(fence(&failed, &target.addresses.0[0], 9).await.is_err());
     assert_eq!(f.server.gather_len(), 1);
@@ -981,12 +980,11 @@ async fn g3_missing_durable_key_failed_fence_retains_gather_until_closed_chain()
         f.server.engine.session(42).unwrap().completed_requests,
         history
     );
-    let successful = crate::test_backend::Fence::new(memory);
+    let successful = crate::test_backend::Fence::default();
     let mut epoch = 9;
     for addr in &target.addresses.0 {
         epoch = epoch.max(fence(&successful, addr, epoch).await.unwrap());
     }
-    successful.raise_barrier(epoch);
     let mut stale = target.clone();
     stale.owner.gid += 1;
     assert!(

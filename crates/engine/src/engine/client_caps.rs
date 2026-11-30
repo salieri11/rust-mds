@@ -58,7 +58,7 @@ impl<J: Journal> Engine<J> {
     /// Handle a client cap message (UPDATE, FLUSH, DROP, RELEASE, RENEW are
     /// processed alike; FLUSHSNAP is acknowledged, there are no snapshots).
     pub fn handle_cap_update(&mut self, client: ClientId, m: CapUpdate) -> Vec<Effect> {
-        if self.is_failed() || self.recovery_semantics == crate::RecoverySemantics::Legacy2 {
+        if self.is_failed() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -330,7 +330,7 @@ impl<J: Journal> Engine<J> {
         items: &[CapReleaseItem],
     ) -> Vec<Effect> {
         let mut out = Vec::new();
-        if self.is_failed() || self.recovery_semantics == crate::RecoverySemantics::Legacy2 {
+        if self.is_failed() {
             return out;
         }
         if !self.sessions.contains_key(&client) {
@@ -452,7 +452,7 @@ impl<J: Journal> Engine<J> {
     /// inodes it kept alive, recovering sizes of files it was writing when
     /// killed), and its idempotency tables.
     pub fn close_session(&mut self, client: ClientId, kill: bool) -> Vec<Effect> {
-        if self.is_failed() || self.recovery_semantics == crate::RecoverySemantics::Legacy2 {
+        if self.is_failed() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -512,7 +512,7 @@ impl<J: Journal> Engine<J> {
     /// progress are forced, except that a client still owing write caps is
     /// to be evicted.
     pub fn session_stale(&mut self, client: ClientId) -> Vec<Effect> {
-        if self.is_failed() || self.recovery_semantics == crate::RecoverySemantics::Legacy2 {
+        if self.is_failed() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -552,7 +552,7 @@ impl<J: Journal> Engine<J> {
     /// A stale session renewed (`Locker::resume_stale_caps`): re-issue its
     /// caps (the client reset its view to `p`).
     pub fn session_resume(&mut self, client: ClientId) -> Vec<Effect> {
-        if self.is_failed() || self.recovery_semantics == crate::RecoverySemantics::Legacy2 {
+        if self.is_failed() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -590,7 +590,7 @@ impl<J: Journal> Engine<J> {
         fcntl_locks: &[FileLock],
         flock_locks: &[FileLock],
     ) -> Result<(), Errno> {
-        if self.is_failed() || self.recovery_semantics == crate::RecoverySemantics::Legacy2 {
+        if self.is_failed() {
             return Err(Errno::EIO);
         }
         if cap_id == u64::MAX {
@@ -641,7 +641,7 @@ impl<J: Journal> Engine<J> {
     /// It does not open either checked-restore recovery gate. Production uses
     /// `finish_reconnect`, then the admitted `RecoveryControlsDrained` marker.
     pub fn reconnect_done(&mut self) -> Vec<Effect> {
-        if self.is_failed() || self.recovery_semantics == crate::RecoverySemantics::Legacy2 {
+        if self.is_failed() {
             return Vec::new();
         }
         if self.grants_released() {

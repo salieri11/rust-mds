@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import select
 import shutil
 import signal
@@ -21,47 +20,6 @@ from mount_guard import (all_ceph_mounts, canonical, capture_mount_identity,
                          exact_physical_mount, external_path, require_same_mount,
                          require_unmounted)
 from g3_client import selected_cases, excluded_cases
-
-
-def persistence_settings(text, daemon_name):
-    """Match CephConf::parse/get and u64 settings in crates/mds/src/config.rs.
-
-    Keys replace each ASCII space/dash with underscore. Sections and keys use
-    ASCII lowercase. Numeric values have no suffix units; interval is seconds.
-    """
-    lower = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
-    if any(character in text for character in "\x1c\x1d\x1e\x1f"):
-        raise Prerequisite("unsupported configuration control separators")
-    sections, section = {}, "global"
-    # Rust str::lines splits LF/CRLF, not Python's extra Unicode separators.
-    for number, raw in enumerate(text.split("\n"), 1):
-        line = re.split(r"[#;]", raw, maxsplit=1)[0].strip()
-        if not line:
-            continue
-        if line.startswith("["):
-            if not line.endswith("]"):
-                raise Prerequisite(f"invalid daemon config section at line {number}")
-            section = line[1:-1].strip().translate(lower)
-        elif "=" in line:
-            key, value = line.split("=", 1)
-            key = key.strip().translate(lower).replace(" ", "_").replace("-", "_")
-            sections.setdefault(section, {})[key] = value.strip().strip('"')
-        else:
-            raise Prerequisite(f"unsupported/invalid daemon config at line {number}; includes are not expanded")
-    settings = {}
-    for key, default in (("rmds_max_checkpoint_generations", 64), ("rmds_checkpoint_interval", 30),
-                         ("rmds_checkpoint_records", 16)):
-        value = next((sections[name][key] for name in (f"mds.{daemon_name}", "mds", "global")
-                      if key in sections.get(name, {})), str(default))
-        digits = value.lstrip("+").lstrip("0") or "0"
-        if (not re.fullmatch(r"\+?[0-9]+", value) or len(digits) > 20 or
-                (len(digits) == 20 and digits > "18446744073709551615")):
-            raise Prerequisite(f"invalid daemon u64 setting {key}={value!r}; suffix units are unsupported")
-        settings[key] = int(digits)
-    if (settings["rmds_max_checkpoint_generations"] < 2 or settings["rmds_checkpoint_interval"] == 0 or
-            settings["rmds_checkpoint_records"] == 0):
-        raise Prerequisite("invalid bounded daemon checkpoint settings")
-    return settings
 
 
 def require_assertions(result, cases):
@@ -134,7 +92,6 @@ class ApplicationTrial(Trial):
         self.ganesha_stable = None
         self.ganesha_log_offset = 0
         self.ganesha_log_inode = None
-        self.capacity = None
         self.profile = "native" if mode == "native" else "nfs41"
         self.cases = selected_cases(self.profile)
 
@@ -185,11 +142,6 @@ class ApplicationTrial(Trial):
                     fields = line.split()
                     if fields[3] == "0A" and int(fields[1].split(":")[1], 16) == 12049:
                         raise Prerequisite("test port 12049 is already owned; no helper will be stopped")
-        self.capacity = self.capacity_check(self.rounds)
-        if self.takeover_pid:
-            argv = process_identity(self.takeover_pid)["argv"]
-            name = argv[argv.index("-i") + 1] if "-i" in argv else argv[argv.index("--id") + 1]
-            self.capacity["selected_standby_budget"] = self.capacity_check(self.rounds, daemon_name=name)
 
     def check_target(self):
         super().check_target()
@@ -200,42 +152,6 @@ class ApplicationTrial(Trial):
                 raise ValueError("selected cold standby changed before failure")
         elif standbys:
             raise ValueError("unselected standby can race the explicit restart")
-
-    def capacity_check(self, remaining, daemon_name=None):
-        daemon_name = daemon_name or self.active["name"]
-        try:
-            text = self.conf.read_bytes().decode("utf-8")
-        except UnicodeError as error:
-            raise Prerequisite("daemon configuration is not valid UTF-8") from error
-        settings = persistence_settings(text, daemon_name)
-        limit = settings["rmds_max_checkpoint_generations"]
-        interval = settings["rmds_checkpoint_interval"]
-        records = settings["rmds_checkpoint_records"]
-        pools = json.loads(command(["ceph", "-c", str(self.conf), "osd", "lspools", "-f", "json"]))
-        names = [pool["poolname"] for pool in pools if pool["poolnum"] == self.identity["metadata_pool"]]
-        if len(names) != 1:
-            raise Prerequisite("metadata pool name cannot be bound to the preserved pool ID")
-        base = ["rados", "-c", str(self.conf), "-p", names[0]]
-        objects = json.loads(command(base + ["--all", "ls", "-f", "json"]))
-        generations = {obj["name"].rsplit(".", 1)[0] for obj in objects if obj["namespace"] == "" and
-                       re.fullmatch(r"rmds\.checkpoint\.0\.\d+\.\d+\.(state|manifest)", obj["name"])}
-        # The old default estimate was eight record-triggered checkpoints per
-        # round at16 records each. Scale that128-record estimate and the time
-        # estimate with the actual selected daemon's thresholds.
-        planned = remaining * ((128 + records - 1) // records +
-                               (self.active_timeout + self.case_timeout + interval - 1) // interval) + 4
-        report = {"daemon_id": daemon_name, "retained_generations": len(generations), "configured_limit": limit,
-                  "planned_additional_generation_budget": planned, "remaining_rounds": remaining,
-                  "checkpoint_interval_seconds": interval, "checkpoint_record_threshold": records,
-                  "per_round_record_estimate": 128,
-                  "estimate_not_reservation": True,
-                  "native_tail": command(base + ["getxattr", "rmds.wal.0.0", "rmds.tail"]).strip(),
-                  "native_trim": command(base + ["getxattr", "rmds.wal.0.0", "rmds.trimmed"]).strip(),
-                  "checkpoint_objects": sorted(obj["name"] for obj in objects if
-                                               obj["name"].rsplit(".", 1)[0] in generations)}
-        if limit < 2 or len(generations) + planned >= limit:
-            raise Prerequisite(f"checkpoint run budget insufficient: {report}; never delete metadata to continue")
-        return report
 
     def assert_clients(self):
         self.check_mount()
@@ -537,7 +453,7 @@ class ApplicationTrial(Trial):
         self.out.mkdir()
         self.artifacts_created = True
         write_json(self.out / "identity-before.json", self.identity)
-        write_json(self.out / "plan.json", {"gate": self.mode, "rounds": self.rounds, "capacity": self.capacity,
+        write_json(self.out / "plan.json", {"gate": self.mode, "rounds": self.rounds,
                                            "selected_cases": list(self.cases), "binary_sha256": self.binary_hash,
                                            "profile": self.profile, "excluded_cases": excluded_cases(self.profile),
                                            "config_sha256": self.conf_hash, "initial_mount": self.snapshot,
@@ -563,8 +479,6 @@ class ApplicationTrial(Trial):
             self.round_dir = self.out / f"round-{number:03d}"
             self.round_dir.mkdir()
             self.phase = f"round{number}:arming"
-            budget = self.capacity_check(self.rounds - number + 1)
-            write_json(self.round_dir / "capacity.json", budget)
             self.assert_clients()
             self.check_target()
             self.assert_locks_held()

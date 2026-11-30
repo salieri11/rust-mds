@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline G5 gate: concurrency proof, WAL codec, and in-memory RADOS append.
+"""Offline G5 gate: concurrency proof and the journal pipeline.
 
 Does not start the daemon and does not write filesystem ``a``.
 """
@@ -34,29 +34,6 @@ class G5OfflineGate(unittest.TestCase):
         r = cargo("-p", "engine", "--lib", "concurrent::")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    def test_wal_codec(self) -> None:
-        r = cargo("-p", "store", "--test", "test_g5_wal")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-    def test_rados_append_fixture(self) -> None:
-        r = cargo(
-            "-p",
-            "store",
-            "--lib",
-            "g5_bodies_append_through_the_wal_and_streams_commit_apart",
-        )
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-    def test_daemon_stream_receipt(self) -> None:
-        r = cargo(
-            "-p",
-            "rmds",
-            "--bin",
-            "ceph-rmds",
-            "a_flush_stream_receipt",
-        )
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
     def test_g5_s_journal_pipeline(self) -> None:
         r = cargo(
             "-p",
@@ -77,16 +54,6 @@ class G5OfflineGate(unittest.TestCase):
 
     def test_g5_serve_hooks(self) -> None:
         r = cargo("-p", "engine", "--lib", "planner_accepts_distinct_names")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-    def test_checkpoint_stream_coverage_roundtrip(self) -> None:
-        r = cargo(
-            "-p",
-            "store",
-            "--test",
-            "test_g2_checkpoint",
-            "materialized_checkpoint_roundtrip",
-        )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 

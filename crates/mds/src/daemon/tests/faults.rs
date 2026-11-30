@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    test_backend::{MemoryBackend, data::DataIo},
-    test_runtime::{Peer, Worker, create, send},
+    test_backend::data::DataIo,
+    test_runtime::{Disk, Peer, Worker, create, send},
 };
 use engine::{EngineConfig, LifecycleIntent, LifecycleKind};
 use proto::{MClientRequest, MClientSession, MdsOp, SessionOp};
@@ -52,14 +52,14 @@ async fn next_job(rx: &mut mpsc::Receiver<ControlEvent>) -> ControlEvent {
         .unwrap()
 }
 
-async fn job_fixture(kind: &str, pool: i64) -> (MemoryBackend, Worker, Server, LifecycleIntent) {
-    let backend = MemoryBackend::default();
+async fn job_fixture(kind: &str, pool: i64) -> (Disk, Worker, Server, LifecycleIntent) {
+    let backend = Disk::default();
     let config = EngineConfig {
         data_pools: vec![pool],
         writeable_range_max_inc_objs: 2,
         ..Default::default()
     };
-    let (loaded, mut worker) = Worker::load(backend.clone(), 1, true, config).await;
+    let (loaded, mut worker) = Worker::load(backend.clone(), 1, config).await;
     let mut server = worker.server(loaded);
     let mut sessions = SessionMap::default();
     worker.ready(&mut server, &mut sessions).await;
@@ -241,7 +241,7 @@ async fn job_fixture(kind: &str, pool: i64) -> (MemoryBackend, Worker, Server, L
         let (tx, mut rx) = mpsc::channel(4);
         server.set_evict_channel(tx);
         server.request_eviction(&mut sessions, 42);
-        let fence = crate::test_backend::Fence::new(backend.clone());
+        let fence = crate::test_backend::Fence::default();
         let epoch = fencing::fence(&fence, &peer.addr, 0).await.unwrap();
         assert!(server.finish_eviction(&mut sessions, rx.try_recv().unwrap(), epoch));
     } else {
@@ -287,7 +287,7 @@ async fn d5_nonempty_required_job_progresses_in_confirmed_clientreplay_without_a
     first.settle(&mut old, &mut old_sessions).await;
     let config = first.config.clone();
     first.stop().await;
-    let (loaded, mut worker) = Worker::load(backend, 2, false, config).await;
+    let (loaded, mut worker) = Worker::load(backend, 2, config).await;
     let server = worker.server(loaded);
     let (mut d, _, mut controls) = offline_daemon().await;
     d.objecter.shutdown();
@@ -459,12 +459,11 @@ async fn g2_fault_lifecycle_partial_io_retry() {
         worker.stop().await;
         stop_offline(&d);
         drop(d);
-        let (loaded, mut restarted) =
-            Worker::load(backend.clone(), 2, false, worker.config.clone()).await;
+        let (loaded, mut restarted) = Worker::load(backend.clone(), 2, worker.config.clone()).await;
         let server = restarted.server(loaded);
         let restored = server.checkpoint_for_test().unwrap();
         let mut expected = initial.clone();
-        // WAL-only load has no volatile cap grants. Reconnect, not data-job
+        // A load from records has no volatile cap grants. Reconnect, not data-job
         // replay, restores cap IDs. Compare every durable field unchanged.
         expected.last_cap_id = restored.last_cap_id;
         assert_eq!(restored, expected);
@@ -618,14 +617,14 @@ async fn g2_fault_lifecycle_completion_cuts_and_late_events() {
         assert!(!d.jobs[&id].active && d.jobs[&id].submitted);
         if cut != "before" {
             if cut == "failed" {
-                backend.memory.lock().unwrap().fail_write = Some("rmds.wal.0.0".into());
+                backend.0.lock().unwrap().fail_append = true;
             }
             d.server.as_mut().unwrap().pump(&mut d.sessions, 32);
             let event = worker.event().await;
             if cut == "failed" {
                 assert!(matches!(
                     event.kind,
-                    persistence::EventKind::Failed(store::StoreError::Io)
+                    persistence::EventKind::Failed(persistence::StoreError::Io)
                 ));
                 d.on_storage_event(event).unwrap();
                 assert!(d.check_failure().is_err());
@@ -656,7 +655,7 @@ async fn g2_fault_lifecycle_completion_cuts_and_late_events() {
         worker.stop().await;
         stop_offline(&d);
         drop(d);
-        let (loaded, mut restarted) = Worker::load(backend, 2, false, worker.config.clone()).await;
+        let (loaded, mut restarted) = Worker::load(backend, 2, worker.config.clone()).await;
         let mut server = restarted.server(loaded);
         let image = server.checkpoint_for_test().unwrap();
         let inode = &image
@@ -691,9 +690,8 @@ async fn g2_fault_lifecycle_completion_cuts_and_late_events() {
 
 #[tokio::test]
 async fn g3_d6_real_worker_reclaim_failed_stale_partial_fences_then_closed_reply() {
-    let backend = MemoryBackend::default();
-    let (loaded, mut worker) =
-        Worker::load(backend.clone(), 1, true, EngineConfig::default()).await;
+    let backend = Disk::default();
+    let (loaded, mut worker) = Worker::load(backend.clone(), 1, EngineConfig::default()).await;
     let mut server = worker.server(loaded);
     let mut sessions = SessionMap::default();
     worker.ready(&mut server, &mut sessions).await;
@@ -848,14 +846,13 @@ async fn g3_d6_real_worker_reclaim_failed_stale_partial_fences_then_closed_reply
             .any(|job| job.ino == file.ino)
     );
     worker.stop().await;
-    let (loaded, next) = Worker::load(backend, 2, false, worker.config.clone()).await;
+    let (loaded, next) = Worker::load(backend, 2, worker.config.clone()).await;
     let old_row = loaded
         .sessions
-        .records
         .iter()
         .find(|row| row.key == target.key)
         .unwrap();
-    assert_eq!(old_row.lifecycle, store::SessionLifecycle::Closed);
+    assert_eq!(old_row.lifecycle, SessionLifecycle::Closed);
     assert_eq!(old_row.cleanup_seq, committed_receipt);
     let server = next.server(loaded);
     assert!(!server.recovered());
@@ -864,8 +861,8 @@ async fn g3_d6_real_worker_reclaim_failed_stale_partial_fences_then_closed_reply
 
 #[tokio::test]
 async fn g3_d6_healthy_active_timer_accounts_received_activity_and_stays_closed_on_loss() {
-    let backend = MemoryBackend::default();
-    let (loaded, mut worker) = Worker::load(backend, 1, true, EngineConfig::default()).await;
+    let backend = Disk::default();
+    let (loaded, mut worker) = Worker::load(backend, 1, EngineConfig::default()).await;
     let mut server = worker.server(loaded);
     let mut sessions = SessionMap::default();
     worker.ready(&mut server, &mut sessions).await;

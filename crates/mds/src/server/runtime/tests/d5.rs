@@ -468,7 +468,7 @@ fn d5_terminal_stop_retains_unknown_commands_protected_inputs_and_queued_write()
     );
     let r = f.server.runtime.as_ref().unwrap();
     assert_eq!(r.terminal_write.as_ref().unwrap().seq, seq);
-    let record = store::record::decode_record(&r.terminal_write.as_ref().unwrap().body).unwrap();
+    let record = &r.terminal_write.as_ref().unwrap().record;
     assert_eq!(record.client_flush.unwrap().tid, 99);
     assert!(r.pending.contains_key(&operation));
     assert!(matches!(
@@ -485,17 +485,13 @@ fn d5_terminal_stop_retains_unknown_commands_protected_inputs_and_queued_write()
 
 #[tokio::test]
 async fn d5_actual_worker_default_budget_terminal_cut_and_larger_same_identity_restart() {
-    use crate::{
-        test_backend::MemoryBackend,
-        test_runtime::{Peer as NativePeer, Worker, send},
-    };
-    let backend = MemoryBackend::default();
+    use crate::test_runtime::{Disk, Peer as NativePeer, Worker, send};
+    let backend = Disk::default();
     let config = EngineConfig {
         max_xattr_size: 64 << 20,
         ..Default::default()
     };
-    let (loaded, mut worker) = Worker::load(backend.clone(), 1, true, config.clone()).await;
-    let identity = loaded.identity.clone();
+    let (loaded, mut worker) = Worker::load(backend.clone(), 1, config.clone()).await;
     let mut server = worker.server(loaded);
     let mut sessions = SessionMap::default();
     worker.ready(&mut server, &mut sessions).await;
@@ -581,21 +577,9 @@ async fn d5_actual_worker_default_budget_terminal_cut_and_larger_same_identity_r
         .insert(b"user.capacity".to_vec(), vec![0x42; fill]);
     assert!(fits(&image, target));
     assert!(!fits(&image, target - 2));
-    // Publish this checked fixture through the actual serialized worker, with
-    // the real owner/tail and ordinary immutable checkpoint/pointer guards.
-    let operation = 900000;
-    worker
-        .tx
-        .send(Command {
-            owner: server.owner(),
-            operation,
-            kind: CommandKind::Checkpoint(image.clone()),
-        })
-        .await
-        .unwrap();
-    let published = worker.event().await;
-    assert_eq!(published.operation, operation);
-    assert!(matches!(published.kind, EventKind::Checkpoint(_)));
+    // Publish this checked fixture as the state a restart loads.
+    backend.0.lock().unwrap().base = Some(image.clone());
+    backend.0.lock().unwrap().records.clear();
     worker.stop().await;
 
     let flush = MClientCaps {
@@ -619,11 +603,10 @@ async fn d5_actual_worker_default_budget_terminal_cut_and_larger_same_identity_r
     for (incarnation, extra, should_fail) in [(3, 0, true), (4, 16384, false)] {
         let mut cfg = config.clone();
         cfg.retry_limits.max_bytes += extra;
-        let mut worker = Worker::launch(backend.clone(), incarnation, false, false, cfg);
+        let mut worker = Worker::launch(backend.clone(), incarnation, cfg);
         let EventKind::Loaded(loaded) = worker.event().await.kind else {
             panic!("same-identity restart failed");
         };
-        assert_eq!(loaded.identity, identity);
         assert_eq!(loaded.state, image);
         let mut server = worker.server(*loaded);
         let mut sessions = SessionMap::default();
@@ -655,7 +638,7 @@ async fn d5_actual_worker_default_budget_terminal_cut_and_larger_same_identity_r
         assert!(server.recovery_structural_done());
         let before = server.engine.inode(inos[1]).unwrap().clone();
         let tail = server.engine.submitted_seq();
-        let appends = backend.memory.lock().unwrap().appends;
+        let appends = backend.0.lock().unwrap().appends;
         server.allow_recovery_finalization(true);
         server.allow_recovery_requests(true);
         for _ in 0..32 {
@@ -668,7 +651,7 @@ async fn d5_actual_worker_default_budget_terminal_cut_and_larger_same_identity_r
             assert_eq!(server.engine.failure(), Some(JournalError::Capacity));
             assert_eq!(server.engine.inode(inos[1]).unwrap(), &before);
             assert_eq!(server.engine.submitted_seq(), tail);
-            assert_eq!(backend.memory.lock().unwrap().appends, appends);
+            assert_eq!(backend.0.lock().unwrap().appends, appends);
             assert!(peer.output.lock().unwrap().is_empty());
             let r = server.runtime.as_ref().unwrap();
             assert_eq!(r.terminal_hold.len(), 1);
@@ -678,7 +661,7 @@ async fn d5_actual_worker_default_budget_terminal_cut_and_larger_same_identity_r
             assert!(!server.has_work());
             assert!(server.ready_jobs().is_empty());
             server.pump(&mut sessions, 64);
-            assert_eq!(backend.memory.lock().unwrap().appends, appends);
+            assert_eq!(backend.0.lock().unwrap().appends, appends);
         } else {
             worker.settle(&mut server, &mut sessions).await;
             assert!(server.try_finish_recovery(&mut sessions));
@@ -687,7 +670,7 @@ async fn d5_actual_worker_default_budget_terminal_cut_and_larger_same_identity_r
                 vec![0x61; 4096]
             );
             assert_eq!(server.engine.submitted_seq(), tail + 1);
-            assert_eq!(backend.memory.lock().unwrap().appends, appends + 1);
+            assert_eq!(backend.0.lock().unwrap().appends, appends + 1);
             let output = peer.output.lock().unwrap();
             let ack = output
                 .iter()

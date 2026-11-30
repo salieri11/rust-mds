@@ -114,40 +114,25 @@ pub struct Config {
 #[derive(Debug, Clone)]
 pub struct PersistenceConfig {
     pub retry_limits: engine::RetryLimits,
-    pub upgrade_retry_targets: bool,
     pub reconnect_timeout: std::time::Duration,
-    pub limits: store::Limits,
     pub op_timeout: std::time::Duration,
-    pub checkpoint_interval: std::time::Duration,
-    pub checkpoint_records: u64,
-    /// Concurrent uncommitted WAL records (G5-S). `1` keeps G1–G3 behavior.
+    /// Concurrent uncommitted journal records. `1` admits one at a time.
     pub journal_pipeline_depth: usize,
     /// Track A: `MetadataTxn` planning mode (`off`, `plan`, `creates`, `full`).
     pub metadata_txn_mode: engine::MetadataTxnMode,
-    /// `rmds_store_format = objects`: directory objects, no full images.
-    pub directory_objects: bool,
-    /// `rmds_shards`: metadata streams of the rank, each with its own store
-    /// worker (subtree shards stage 1). Shards above 0 need directory objects.
-    pub shards: u64,
-    /// `rmds_ceph_format = readonly`: serve an existing CephFS file system,
-    /// read-only. Default off: such a file system is refused.
-    pub ceph_readonly: bool,
+    /// The daemon cannot write the Ceph format yet, so it always serves
+    /// read-only. No option changes it. Tests serve writes in memory.
+    pub read_only: bool,
 }
 impl Default for PersistenceConfig {
     fn default() -> Self {
         Self {
             retry_limits: engine::RetryLimits::default(),
-            upgrade_retry_targets: false,
             reconnect_timeout: std::time::Duration::from_secs(45),
-            limits: store::Limits::default(),
-            op_timeout: crate::persistence::OP_TIMEOUT,
-            checkpoint_interval: std::time::Duration::from_secs(30),
-            checkpoint_records: 16,
+            op_timeout: std::time::Duration::from_secs(30),
             journal_pipeline_depth: 1,
             metadata_txn_mode: engine::MetadataTxnMode::Off,
-            directory_objects: false,
-            shards: 1,
-            ceph_readonly: false,
+            read_only: true,
         }
     }
 }
@@ -161,7 +146,6 @@ pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Config> {
     let mut mon_host: Option<String> = None;
     let mut public_addr: Option<String> = None;
     let mut join_fs: Option<String> = None;
-    let mut upgrade_retry_targets = false;
 
     let mut it = args.into_iter().peekable();
     while let Some(arg) = it.next() {
@@ -188,12 +172,6 @@ pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Config> {
             "-m" | "--mon-host" | "--mon_host" => mon_host = Some(value(&flag)?),
             "--public-addr" | "--public_addr" => public_addr = Some(value(&flag)?),
             "--mds-join-fs" | "--mds_join_fs" => join_fs = Some(value(&flag)?),
-            "--upgrade-retry-targets" => {
-                if inline.is_some() {
-                    bail!("--upgrade-retry-targets takes no value");
-                }
-                upgrade_retry_targets = true;
-            }
             // Accepted and ignored: foreground/debug switches and the logging, user, group and
             // identity options cephadm and Rook pass.
             "-f" | "--foreground" | "-d" => {}
@@ -270,13 +248,7 @@ pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Config> {
             .unwrap_or(Ok(default))
     };
     let mut persistence = PersistenceConfig {
-        upgrade_retry_targets,
         op_timeout: std::time::Duration::from_secs(number("rmds_osd_op_timeout", 30)?),
-        checkpoint_interval: std::time::Duration::from_secs(number(
-            "rmds_checkpoint_interval",
-            30,
-        )?),
-        checkpoint_records: number("rmds_checkpoint_records", 16)?,
         ..Default::default()
     };
     persistence.retry_limits = retry_limits(&conf, &id)?;
@@ -303,56 +275,8 @@ pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Config> {
     {
         bail!("mds_reconnect_timeout must be positive, finite and support a 2R deadline");
     }
-    persistence.limits.max_record_bytes = usize::try_from(number(
-        "rmds_max_record_bytes",
-        persistence.limits.max_record_bytes as u64,
-    )?)?;
-    persistence.limits.max_wal_bytes = usize::try_from(number(
-        "rmds_max_wal_bytes",
-        persistence.limits.max_wal_bytes as u64,
-    )?)?;
-    persistence.limits.max_wal_keys = number("rmds_max_wal_keys", persistence.limits.max_wal_keys)?;
-    persistence.limits.max_checkpoint_bytes = usize::try_from(number(
-        "rmds_max_checkpoint_bytes",
-        persistence.limits.max_checkpoint_bytes as u64,
-    )?)?;
-    persistence.limits.max_batch_bytes = persistence
-        .limits
-        .max_batch_bytes
-        .max(persistence.limits.max_record_bytes);
-    persistence.limits.max_checkpoint_generations = number("rmds_max_checkpoint_generations", 64)?;
-    persistence.limits.trim_keys = usize::try_from(number("rmds_trim_page_keys", 256)?)?;
-    persistence.directory_objects = match conf.get(&id, "rmds_store_format") {
-        None | Some("image") => false,
-        Some("objects") => true,
-        Some(other) => anyhow::bail!("invalid rmds_store_format = {other} (image or objects)"),
-    };
-    persistence.shards = number("rmds_shards", 1)?;
-    if !(1..=64).contains(&persistence.shards) {
-        anyhow::bail!("rmds_shards = {} is outside 1..=64", persistence.shards);
-    }
-    if persistence.shards > 1 && !persistence.directory_objects {
-        anyhow::bail!("rmds_shards above 1 needs rmds_store_format = objects");
-    }
-    persistence.ceph_readonly = match conf.get(&id, "rmds_ceph_format") {
-        None | Some("off") => false,
-        Some("readonly") => true,
-        Some(other) => anyhow::bail!("invalid rmds_ceph_format = {other} (off or readonly)"),
-    };
-    if persistence.ceph_readonly && persistence.shards != 1 {
-        anyhow::bail!("rmds_ceph_format = readonly needs rmds_shards = 1");
-    }
-    // Zero keeps every checkpoint generation and restores the old hard cap.
-    persistence.limits.checkpoint_keep = number("rmds_checkpoint_keep", 2)?;
-    if persistence.op_timeout.is_zero()
-        || persistence.checkpoint_interval.is_zero()
-        || persistence.checkpoint_records == 0
-        || persistence.limits.max_record_bytes <= store::framing::OVERHEAD
-        || persistence.limits.max_record_bytes > 16 << 20
-        || persistence.limits.max_wal_bytes / persistence.limits.max_record_bytes < 8
-        || persistence.limits.max_checkpoint_generations < 2
-    {
-        bail!("invalid bounded persistence settings");
+    if persistence.op_timeout.is_zero() {
+        bail!("rmds_osd_op_timeout must be positive");
     }
 
     Ok(Config {
@@ -447,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn e1_upgrade_option_is_explicit_and_limits_are_startup_only() {
+    fn e1_limits_are_startup_only() {
         let dir = std::env::temp_dir().join(format!("rmds-e1-conf-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ceph.conf");
@@ -459,61 +383,34 @@ mod tests {
             path.to_str().unwrap().into(),
         ];
         let normal = from_args(base.clone()).unwrap();
-        assert!(!normal.persistence.upgrade_retry_targets);
         assert_eq!(normal.persistence.retry_limits.max_completions, 7);
         assert_eq!(normal.persistence.retry_limits.max_bytes, 100000);
-        let opted = from_args(
-            base.clone()
-                .into_iter()
-                .chain(["--upgrade-retry-targets".into()]),
-        )
-        .unwrap();
-        assert!(opted.persistence.upgrade_retry_targets);
-        assert!(
-            from_args(
-                base.clone()
-                    .into_iter()
-                    .chain(["--upgrade-retry-targets=false".into()])
-            )
-            .is_err()
-        );
         std::fs::write(&path, "[global]\nmon_host = 127.0.0.1:6789\nrmds_max_retry_bytes = 100000\n[mds.rust]\nrmds_max_retry_bytes = +1\n").unwrap();
         assert!(
             from_args(base).is_err(),
             "present invalid specific value cannot fall back to global/default"
-        );
-        assert_eq!(
-            opted.persistence.retry_limits, normal.persistence.retry_limits,
-            "a parsed startup snapshot does not resize"
         );
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
-    fn shard_count_needs_directory_objects() {
-        let dir = std::env::temp_dir().join(format!("rmds-shards-conf-{}", std::process::id()));
+    fn no_option_selects_a_format_or_a_write_path() {
+        let dir = std::env::temp_dir().join(format!("rmds-ro-conf-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ceph.conf");
-        let parse = |body: &str| {
-            std::fs::write(
-                &path,
-                format!("[global]\nmon_host = 127.0.0.1:6789\n[mds.rust]\n{body}"),
-            )
-            .unwrap();
-            from_args([
-                "-i".to_string(),
-                "rust".into(),
-                "-c".into(),
-                path.to_str().unwrap().into(),
-            ])
-        };
-        assert_eq!(parse("").unwrap().persistence.shards, 1);
-        let four = parse("rmds_store_format = objects\nrmds_shards = 4\n").unwrap();
-        assert_eq!(four.persistence.shards, 4);
-        assert!(parse("rmds_shards = 4\n").is_err());
-        assert!(parse("rmds_store_format = objects\nrmds_shards = 0\n").is_err());
-        assert!(parse("rmds_store_format = objects\nrmds_shards = 65\n").is_err());
+        for body in [
+            "",
+            "rmds_store_format = objects\nrmds_shards = 4\n",
+            "rmds_store_format = image\n",
+            "rmds_ceph_format = off\n",
+        ] {
+            let text = format!("[global]\nmon_host = 127.0.0.1:6789\n[mds.rust]\n{body}");
+            std::fs::write(&path, text).unwrap();
+            let args = ["-i", "rust", "-c", path.to_str().unwrap()];
+            let config = from_args(args.map(String::from)).unwrap();
+            assert!(config.persistence.read_only, "{body}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

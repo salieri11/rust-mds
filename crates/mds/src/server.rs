@@ -869,7 +869,7 @@ impl<J: Journal> Server<J> {
     }
 
     pub fn log_status(&self) {
-        debug!(fs = %self.fs_name, journal_backend = "guarded WAL",
+        debug!(fs = %self.fs_name, journal_backend = "in memory, read-only",
             submitted = self.engine.submitted_seq(), committed = self.engine.journal().committed_seq(),
             flush_target = ?self.mdlog_flush_target, request_contexts = self.pending_requests.len(),
             held_work = self.held_work.len(), held_work_bytes = self.held_work_bytes,

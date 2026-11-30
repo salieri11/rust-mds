@@ -5,7 +5,7 @@
 //! - `monc`: monitor session, cephx, MDSMap, beacons; drives the rank state machine.
 //! - `msgr`: the client-facing messenger (msgr1 first).
 //! - sessions: one per client connection identity, each with its own ordered send queue.
-//! - `engine`: the metadata engine for the single shard of this milestone.
+//! - `engine`: the metadata engine of the rank.
 //! - `proto`: translation between wire messages and engine calls and effects.
 
 mod auth_caps;
@@ -17,11 +17,11 @@ mod journal;
 #[cfg(test)]
 mod multi_rank;
 mod persistence;
+mod pool;
 mod rados;
 mod send_fault;
 mod server;
 mod session;
-mod shard_table;
 #[cfg(test)]
 mod test_backend;
 #[cfg(test)]

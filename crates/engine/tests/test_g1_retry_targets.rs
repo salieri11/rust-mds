@@ -212,29 +212,6 @@ fn moved_creator_retry_returns_capless_original_target_error() {
     assert_eq!(fs.e.journal().last_seq(), seq);
 }
 
-#[test]
-fn legacy_histories_load_without_new_target_rules_but_cannot_serve() {
-    let mut fs = Fs::new();
-    fs.mkfile(C1, ROOT, "f").unwrap();
-    let mut cp = fs.e.checkpoint().unwrap();
-    cp.recovery_semantics = RecoverySemantics::Legacy2;
-    let done = &mut cp
-        .sessions
-        .iter_mut()
-        .find(|s| s.key.client == C1)
-        .unwrap()
-        .completed_requests[0];
-    done.reply_target_ino = None;
-    done.created_ino = Some(0x1234_5678_0000);
-    let mut e = Engine::restore(config(), MemJournal::at_seq(cp.covered_seq, false), cp).unwrap();
-    let result = e.step(Some(EngineInput::RecoveryControlsDrained), permit());
-    assert!(matches!(result, Err(StepError::UpgradeRequired { .. })));
-    assert!(matches!(
-        e.checkpoint_for_retry_upgrade(),
-        Err(RestoreError::UpgradeRequired(_))
-    ));
-}
-
 fn drive(e: &mut Engine<MemJournal>, mut step: EngineStep) -> Vec<Effect> {
     let mut effects = Vec::new();
     for _ in 0..256 {
@@ -1583,46 +1560,6 @@ fn a_file_stat_completes_while_the_writer_waits_for_a_lock() {
     assert!(!revokes(&eff).is_empty());
     let more = fs.settle(&eff);
     assert_eq!(reply_for(&more, C2, tid).unwrap().result, 0);
-}
-
-#[test]
-fn legacy_clean_export_preserves_every_logical_field_and_cannot_enable_service() {
-    let mut fs = Fs::new();
-    fs.mkfile(C1, ROOT, "file").unwrap();
-    fs.symlink(C2, ROOT, "link", "target").unwrap();
-    for c in [C1, C2, C3] {
-        fs.e.close_session(c, false);
-    }
-    let mut cp = fs.e.checkpoint().unwrap();
-    assert!(cp.sessions.is_empty());
-    cp.recovery_semantics = RecoverySemantics::Legacy2;
-    let mut e = Engine::restore(
-        config(),
-        MemJournal::at_seq(cp.covered_seq, false),
-        cp.clone(),
-    )
-    .unwrap();
-    let exported = e.checkpoint_for_retry_upgrade().unwrap();
-    let mut expected = cp.clone();
-    expected.recovery_semantics = RecoverySemantics::RetainedTargets3;
-    assert_eq!(exported, expected);
-    assert_eq!(e.checkpoint().unwrap(), cp);
-    assert!(matches!(
-        e.step(Some(EngineInput::RecoveryControlsDrained), permit()),
-        Err(StepError::UpgradeRequired { .. })
-    ));
-    assert!(e.open_session(C1).is_empty());
-    assert!(e.session(C1).is_none());
-    assert!(e.reconnect_done().is_empty());
-    assert!(matches!(
-        e.finish_reconnect(&[]),
-        Err(RestoreError::UpgradeRequired(_))
-    ));
-    let mut replacement = recover(exported, config());
-    replacement.open_session(C1);
-    let step = send(&mut replacement, C1, mknod(100, "after-upgrade"));
-    drive(&mut replacement, step);
-    let _ = recover(replacement.checkpoint().unwrap(), config());
 }
 
 #[test]

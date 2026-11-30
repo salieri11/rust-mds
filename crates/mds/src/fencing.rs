@@ -25,7 +25,6 @@ pub struct Eviction {
 
 /// Small test boundary. Production uses the same Objecter/messenger as the daemon.
 pub trait FenceBackend: Sync {
-    fn raise_barrier(&self, epoch: u32);
     fn is_blocklisted(&self, addr: &EntityAddr) -> bool;
     fn blocklist(
         &self,
@@ -55,9 +54,6 @@ pub struct ClusterFence {
 }
 
 impl FenceBackend for ClusterFence {
-    fn raise_barrier(&self, epoch: u32) {
-        self.objecter.set_epoch_barrier(epoch);
-    }
     fn is_blocklisted(&self, addr: &EntityAddr) -> bool {
         self.objecter.osdmap().is_blocklisted(addr)
     }
@@ -171,7 +167,6 @@ mod tests {
             stop: usize,
         }
         impl FenceBackend for Watched {
-            fn raise_barrier(&self, _: u32) {}
             fn is_blocklisted(&self, _: &EntityAddr) -> bool {
                 self.calls.load(Ordering::Relaxed) > 0
             }
@@ -217,7 +212,6 @@ mod tests {
         log: Mutex<Vec<&'static str>>,
     }
     impl FenceBackend for Backend {
-        fn raise_barrier(&self, _: u32) {}
         fn is_blocklisted(&self, _: &EntityAddr) -> bool {
             self.log.lock().unwrap().push("entry");
             self.entry && self.log.lock().unwrap().contains(&"wait")

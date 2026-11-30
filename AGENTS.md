@@ -12,15 +12,20 @@ A CephFS metadata server (MDS) written in Rust from scratch (no librados, no C++
 
 The mounted kernel and ceph-fuse failover passed two SIGKILL rounds (`APPLICATION_PASS`, `/var/tmp/g3-native-r19`). `design/workplan.md` records that result. Reply loss, `FLUSH_ACK` loss, cold standby takeover, and protocol reconnect timing are follow-ups in `current/g3-follow-up.md`. G0–G4 closed on filesystem `a`, 2026-11-16 (`current/g0-g4-closeout.md`, `a3d8655`). Serving daemon was `target-g4/debug/ceph-rmds` on `rmds.wal.0.0` until 2026-11-28. G5 proof gate closed 2026-11-16 (`current/g5-concurrency.md`). **Deferred:** G3 follow-ups (`current/g3-follow-up.md`), E1 promotion/D5, G6–G7, M0b, multi-shard production, `MetadataTxn` on the client `Engine::step` path. The 2026-10-25 and 2026-10-26 paragraphs above stay historical.
 
-## Directory-object store — 2026-11-28
+## One format: Ceph — 2026-11-29
 
-Filesystem `a` stores metadata as directory objects (`design/dirstore.md`, ledger `current/dirstore.md`). The conversion is one-way: older binaries fail closed on fs `a`. `[mds.rust]` sets `rmds_store_format = objects`; the default stays `image`. Serve fs `a` with a binary built from this tree (`cargo build --release -p rmds`). The pre-conversion pool export, old binary and old conf are in `/var/tmp/dirstore-convert-20261128/`. Do not delete `rmds.dir.*`, `rmds.meta.0` or the generation-1 bootstrap checkpoint. Next: subtree shards stage 1 (multi-stream store per shard).
+The Rust MDS replaces the C++ MDS on any existing CephFS without conversion. Nothing in the data format changes; only the MDS is new. There is no second format. The private `rmds.*` store, its checkpoints, stored shard records, upgrade path and options are removed from this tree. Do not add a private object, record, omap key, xattr, compat bit or option to the pools. Do what C++ does. Read `current/ceph-ondisk-compat.md` first.
+
+- `crates/cephfs` is the only code that decodes or encodes stored metadata. Engine records are in memory only.
+- The daemon serves read-only until the Ceph write path is connected. No option changes it.
+- Filesystem `a` on the dev cluster holds only private objects, written by an older binary. Binaries from this tree refuse it. Binaries in old `target-*` directories still write the private format: do not start them.
+- Text below that names `rmds.*` objects, checkpoints, `crates/store`, `rmds_store_format` or "Preserve fs44" is history.
 
 ## Commands
 
 ```sh
 cargo test --workspace                 # current results belong in progress_ledger.md; old counts are historical
-cargo test -p <crate>                  # denc | auth | msgr | monc | proto | engine | osdc | store | rmds
+cargo test -p <crate>                  # denc | auth | msgr | monc | proto | engine | osdc | cephfs | rmds
 cargo build -p rmds                    # the daemon binary: target/debug/ceph-rmds
 cargo fmt --all                        # rustfmt, default settings (no rustfmt.toml)
 cargo clippy --workspace --all-targets # record actual warnings and failures; QA owns baseline
@@ -55,7 +60,7 @@ cargo run -p osdc --example rados_live    # live RADOS I/O as mds.rust; prints P
 scripts/smoke.sh [--keep] [--release]     # end-to-end gate: rank 0 active, kernel+fuse mounts, I/O
 ```
 
-- Production now uses native persistent load and fails closed on missing/foreign/corrupt state; empty replay was historical base `f54d298` behavior. `devcluster/newfs.sh` requires separate QA fresh-setup authorization. Never use it inside persistence/recovery gates: keep filesystem identity and pools unchanged.
+- `devcluster/newfs.sh` requires separate QA fresh-setup authorization.
 - Other scripts: `stop.sh` (keeps data), `reset.sh` (new cluster, new keys), `status.sh`, `mount-kernel.sh <dir> [v1|v2]`, `mount-fuse.sh <dir>`, `umount.sh <dir>`, `smoke-test.sh <mnt>`, `ganesha.sh start|stop`. `devcluster/README.md` documents every path, port and option.
 - Daemon logging goes through the `RMDS_LOG` env var (e.g. `RMDS_LOG=debug`). The daemon has no admin socket yet.
 
@@ -78,16 +83,14 @@ Cargo workspace (edition 2024, Rust 1.99, resolver 3), all crates under `crates/
 | `msgr` | tokio messenger, msgr1 client and server only. msgr2 sits behind internal frame traits |
 | `monc` | MonClient (hunting, auth, ticket renewal, subscriptions), MDSMap decoding, beacons, `CephConf`. `examples/probe.rs` is a minimal daemon |
 | `proto` | all `MClient*` wire messages. Byte-identical decode/re-encode of captured traffic, ceph-dencoder cross-checks, fuzzed |
-| `engine` | in-memory metadata engine (namespace, POSIX, caps, locks, sessions, journal). **No dependency on the wire crates** |
+| `engine` | in-memory metadata engine (namespace, POSIX, caps, locks, sessions, records). **No dependency on the wire crates** |
 | `osdc` | OSDMap, CRUSH, MOSDOp, Objecter for the MDS's own RADOS I/O |
-| `store` | Primary schema-2 guarded WAL/checkpoint/session packages and cfg(test) E2 fixture accepted. Conservative root-shard G2 STORAGE-RESTART gate accepted on layered evidence, not a fresh native PASS. E1 remains isolated, not promoted. |
-| `mds` (package `rmds`, bin `ceph-rmds`) | Production `Server<DaemonJournal>` / `Engine<DaemonJournal>`, step scheduler, tagged native store worker, durable OPEN/CLOSE and lifecycle completion. D1–D4/clientless E2 and D6/R1/six-site cleanup accepted; nonempty finalization remains held pending E1/D5. |
+| `cephfs` | the Ceph on-disk format: loading, journal replay and journal events of the C++ MDS. The only stored format |
+| `mds` (package `rmds`, bin `ceph-rmds`) | `Server<DaemonJournal>` / `Engine<DaemonJournal>`, step scheduler, read-only worker over `cephfs`, session lifecycle in memory |
 
-Production data flow: client message → wire-free `EngineInput` → `Engine::step` with at most one `RecordPermit` → `DaemonJournal` encoding/outbox → native guarded store worker → owner/operation-tagged completion → `JournalEvent` → safe effects through `Session::send` in order. Commit callbacks materialize output before another admitted step. Daemon `MemJournal` compatibility entry points are test-only. See `crates/mds/README.md`, `design/persistence-contract.md` and `HANDOVER.md` section 5.3.
+Data flow: client message → wire-free `EngineInput` → `Engine::step` with at most one `RecordPermit` → `DaemonJournal` queue (in memory) → storage worker → owner/operation-tagged completion → `JournalEvent` → safe effects through `Session::send` in order. The worker accepts only session bookkeeping and fails on a record that changes the namespace. See `crates/mds/README.md`.
 
-Engine calling model today: one `Engine` per shard, `&mut self`, never blocks, never does I/O. Every mutation becomes one self-contained `JournalRecord`. Replies are released only after commit (safe replies only). Effects include replies, cap messages, realm splits, recalls, and daemon work (purge, truncate, evict). That calling model is the compatibility foundation. The G5 target is `design/transactions.md`: planned transactions, hierarchical locks, and per-stream commit tokens. Do not grow the G1–G3 scalar sequence into the multi-stream WAL. A shard is not a subvolume (`design/store.md` section 6, decision D3).
-
-Current durable defaults: one root shard/stream; 30 s Objecter actor timeout; checkpoint every 30 s or 16 records; 1 MiB maximum framed record; 64 MiB retained WAL; 64 retained checkpoint generations. SIGUSR1 requests a checkpoint. No checkpoint GC or dynamic lease-refill worker exists. Generation/WAL pressure pauses admission; increase the documented budget and restart with the same identity, never delete metadata. Active messenger backlog has no capacity feedback; daemon queue bounds are not an end-to-end outbound memory bound.
+Engine calling model today: one `Engine` per shard, `&mut self`, never blocks, never does I/O. Every mutation becomes one self-contained `JournalRecord`. Replies are released only after commit (safe replies only). Effects include replies, cap messages, realm splits, recalls, and daemon work (purge, truncate, evict). That calling model is the compatibility foundation. The target is high concurrency with subtree-based locks that live in memory only. One rank has one journal, as in Ceph.
 
 Reference material for exact C++ behavior: `mds-rust-map/` (facts-only map of the C++ MDS and a 935-entry feature catalog; start at its README) and the Ceph `main` source at `/home/ubuntu/ceph`. The Linux kernel client tree is checked out at `/mnt/workspace/ceph-client` (7.3.0-rc6); the dev machine runs `7.0.0-1012-ibm`, which is older. The differences are bug fixes and MDS-irrelevant features only; the wire protocol is the same, so either tree serves as reference.
 
@@ -95,7 +98,7 @@ Reference material for exact C++ behavior: `mds-rust-map/` (facts-only map of th
 
 - Doc comments state the wire format implemented and cite the C++ file and symbol followed.
 - New decisions go into the decision log (`design/minimum-feature-set.md` section 8.1).
-- Day-one hooks must stay intact (design 5.1): connection reading separate from execution; every client message through the per-session funnel; self-contained versioned WAL records; the clientreplay phase exists; the allocator can delegate inode ranges; shard ownership epochs are checked on every WAL append.
+- Day-one hooks must stay intact (design 5.1): connection reading separate from execution; every client message through the per-session funnel; the clientreplay phase exists; the allocator can delegate inode ranges.
 - Client invariants (design section 7) must never be violated. Violations crash or hang unmodified clients (a forward for an answered tid, a wrong dentry-trace parent, directory `nlink` other than 1, trailing bytes in replies). Check `MClientReply::check_invariants_for(&req)` before sending.
 - **License caution:** the kernel's `net/ceph` and `fs/ceph` are GPL-2.0. You may read kernel code to understand client behavior. Never translate it into this codebase. The C++ Ceph sources (LGPL) and `mds-rust-map/` are the references.
 - Generated files (do not hand-edit): `crates/denc/src/features.rs`, `design/minimum-feature-set-catalog.md` and its JSON.

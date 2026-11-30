@@ -1,5 +1,7 @@
 # Rust MDS: metadata store
 
+> **2026-11-29: there is one format, the Ceph format.** The private `rmds.*` store, its checkpoints, its stored shard records and its options are removed (`current/ceph-ondisk-compat.md`). Only the MDS is new. **This document is withdrawn.** It describes the removed store. Do not implement it.
+
 > Selected design, 2026-10-22. Stable guarded write-ahead log (WAL) objects and immutable checkpoints replace the rotating-segment draft. The exact first-milestone interfaces and failure rules are in [persistence-contract.md](persistence-contract.md). These are implementation requirements, not completed features. The 2026-10-28 identity revision is in sections 6 and 7. A shard is not a subvolume, and an inode number is not ownership. Sections 1–5 stay the G1–G3 object roles.
 
 2026-10-25 extension: [recovery-contract.md](recovery-contract.md) has scoped E2/D6/wire-REPLAY acceptance. Its ordinary E1 clean-session format transition is independently accepted as a contract: sections 3.2–3.4 and engine/configuration joins in [current/astra-recovery-contract-review.md](../current/astra-recovery-contract-review.md), and sections 3.5–3.8 in [current/astra-retry-upgrade-review.md](../current/astra-retry-upgrade-review.md). The transition preserves these object roles and original bootstrap bytes. It adds required authority semantics 3, a resumable Upgrading phase and one new immutable checkpoint. This contract acceptance is separate from any offline implementation acceptance. It is not live-upgrade authorization or accepted schema-3 evidence.

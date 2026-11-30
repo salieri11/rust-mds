@@ -126,16 +126,6 @@ fn zero_instance_baseline_getter_and_checkpoint_export_do_not_create_credit() {
     .unwrap();
     assert_eq!(restored.retry_capacity_epoch(), 0);
     assert_eq!(restored.retry_capacity_epoch(), 0);
-    let mut legacy = cp;
-    legacy.recovery_semantics = RecoverySemantics::Legacy2;
-    let legacy = Engine::restore(
-        config(),
-        MemJournal::at_seq(legacy.covered_seq, false),
-        legacy,
-    )
-    .unwrap();
-    legacy.checkpoint_for_retry_upgrade().unwrap();
-    assert_eq!(legacy.retry_capacity_epoch(), 0);
 }
 
 #[test]

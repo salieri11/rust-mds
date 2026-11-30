@@ -14,7 +14,7 @@ impl<J: Journal> Engine<J> {
         if (MDS_INO_MDSDIR_OFFSET..MDS_INO_SYSTEM_BASE).contains(&ino) {
             return Err(Errno::ESTALE);
         }
-        if self.inodes.contains_key(&ino) && !self.incoming.contains(&ino) {
+        if self.inodes.contains_key(&ino) {
             Ok(ino)
         } else {
             Err(Errno::ESTALE)
@@ -31,7 +31,7 @@ impl<J: Journal> Engine<J> {
             b"" | b"." => Ok(cur),
             b".." => Ok(dir.parent.as_ref().map(|(p, _)| *p).unwrap_or(cur)),
             _ => match dir.lookup(name).map(|d| d.ino) {
-                Some(ino) if !self.incoming.contains(&ino) => Ok(ino),
+                Some(ino) => Ok(ino),
                 _ => Err(Errno::ENOENT),
             },
         }

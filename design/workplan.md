@@ -1,5 +1,7 @@
 # Rust MDS: builder workplan
 
+> **2026-11-29: there is one format, the Ceph format.** The private `rmds.*` store, its checkpoints, its stored shard records and its options are removed (`current/ceph-ondisk-compat.md`). Only the MDS is new. Every part of this document that stores a private object, record, checkpoint, stream or shard map is withdrawn. The wire and in-memory behavior stays.
+
 > Approved direction, 2026-10-22, base `f54d298`. This replaces the 2026-10-11 stage order. The user selected stable guarded WAL objects and immutable checkpoints. The first build cycle ends at G3. [persistence-contract.md](persistence-contract.md) fixes first-milestone interfaces; [store.md](store.md) fixes storage roles. No gate is passed by a design document alone.
 >
 > 2026-10-28 identity revision: a shard is not a subvolume. `SubvolumeId`, `ShardId`, `InodeId`, `OwnerEpoch` and `JournalStreamId` stay separate. G1–G3 keep the selected single-shard store. They do not wait for the concurrency proof. G4 applies the tenant boundary. G5 proves [transactions.md](transactions.md) before multi-stream and cross-shard layout changes. Inode-number leases allocate numbers. They do not own the inodes.

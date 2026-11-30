@@ -734,149 +734,6 @@ class ControllerTests(unittest.TestCase):
         self.addCleanup(item.stop)
         return result
 
-    def test_budget_refuses_before_workload_and_never_deletes(self):
-        objects = [{"namespace": "", "name": f"rmds.checkpoint.0.1.{i}.manifest"} for i in range(40)]
-        commands = []
-
-        def read(args):
-            commands.append(args)
-            if "lspools" in args:
-                return json.dumps([{"poolnum": 88, "poolname": "meta"}])
-            if "ls" in args:
-                return json.dumps(objects)
-            return "165"
-
-        self.patch(gate, "command", side_effect=read)
-        with self.assertRaisesRegex(base.Prerequisite, "budget insufficient"):
-            self.trial.capacity_check(2)
-        self.assertFalse(self.trial.out.exists())
-        self.assertFalse(any(token in args for args in commands for token in ("rm", "newfs", "reset", "setxattr")))
-
-    def review_capacity_reader(self, count=15):
-        objects = [{"namespace": "", "name": f"rmds.checkpoint.0.1.{i}.manifest"} for i in range(count)]
-
-        def read(args, **kwargs):
-            if "lspools" in args:
-                return json.dumps([{"poolnum": 88, "poolname": "meta"}])
-            if "ls" in args:
-                return json.dumps(objects)
-            return "165"
-
-        return self.patch(gate, "command", side_effect=read)
-
-    def assert_review_limit_20_refuses(self, text):
-        self.conf.write_text(text)
-        self.review_capacity_reader()
-        with self.assertRaisesRegex(base.Prerequisite, "configured_limit.*20") as error:
-            self.trial.capacity_check(2)
-        self.assertEqual(base.failure_code(error.exception, self.trial), 2)
-        self.assertFalse(self.trial.out.exists())
-
-    def test_review_capacity_accepts_daemon_hyphen_spelling_not_default(self):
-        self.assert_review_limit_20_refuses("[global]\nrmds-max-checkpoint-generations = 20\n")
-
-    def test_review_capacity_accepts_daemon_uppercase_key_not_default(self):
-        self.assert_review_limit_20_refuses("[global]\nRMDS_MAX_CHECKPOINT_GENERATIONS = 20\n")
-
-    def test_review_capacity_accepts_daemon_uppercase_section_not_default(self):
-        self.assert_review_limit_20_refuses("[MDS.RUST]\nrmds_max_checkpoint_generations = 20\n")
-
-    def test_review_capacity_quoted_number_comments_and_normalized_overrides(self):
-        self.assert_review_limit_20_refuses('[GLOBAL]\nrmds max checkpoint generations = 100 # fallback\n'
-                                           '[MDS]\nRMDS-MAX-CHECKPOINT-GENERATIONS = 80\n'
-                                           '[MDS.RUST]\nrmds_max_checkpoint_generations = "20" ; selected\n')
-
-    def test_review_capacity_selected_standby_limit_is_checked_before_admission(self):
-        self.conf.write_text("[global]\nrmds_max_checkpoint_generations=64\n"
-                             "[MDS.FOLLOWER]\nRMDS-MAX-CHECKPOINT-GENERATIONS=20\n")
-        self.review_capacity_reader()
-        self.trial.takeover_pid = 9002
-        self.patch(base.Trial, "preflight")
-        self.patch(gate.shutil, "which", return_value="/mocked-required-tool")
-        self.patch(gate, "process_identity", return_value={"argv": ["ceph-rmds", "-i", "follower", "--keyring", str(self.trial.keyring)]})
-        with self.assertRaisesRegex(base.Prerequisite, "configured_limit.*20"):
-            self.trial.preflight()
-        self.assertFalse(self.trial.workload_started)
-
-    def test_review_capacity_runtime_recheck_is_failure_not_application_pass(self):
-        self.conf.write_text("[MDS.RUST]\nrmds-max-checkpoint-generations=20\n")
-        self.review_capacity_reader()
-        self.trial.workload_started = True
-        with self.assertRaises(base.Prerequisite) as error:
-            self.trial.capacity_check(1)
-        self.assertEqual(base.failure_code(error.exception, self.trial), 1)
-        self.assertFalse((self.trial.out / "result.json").exists())
-
-    def test_review_capacity_budget_uses_configured_checkpoint_interval_seconds(self):
-        self.conf.write_text("[MDS.RUST]\nRMDS-CHECKPOINT-INTERVAL=1\n")
-        self.review_capacity_reader()
-        with self.assertRaisesRegex(base.Prerequisite, "budget insufficient"):
-            self.trial.capacity_check(2)
-
-    def test_review_capacity_budget_uses_configured_record_threshold(self):
-        self.conf.write_text("[mds.rust]\nrmds checkpoint records=1\n")
-        self.review_capacity_reader()
-        with self.assertRaisesRegex(base.Prerequisite, "budget insufficient"):
-            self.trial.capacity_check(2)
-
-    def test_capacity_valid_spellings_quotes_comments_and_u64_values_are_not_defaults(self):
-        read = self.review_capacity_reader()
-        for key in ("rmds_max_checkpoint_generations", "rmds-max-checkpoint-generations",
-                    "rmds max checkpoint generations", "RMDS_MAX_CHECKPOINT_GENERATIONS",
-                    "RMDS-MAX checkpoint_generations"):
-            for section in ("GLOBAL", "MDS", "MDS.RUST"):
-                for number in ("96", "+096", '"96"'):
-                    with self.subTest(key=key, section=section, value=number):
-                        self.conf.write_text(f"[{section}]\n{key}={number} ; comment\n")
-                        result = self.trial.capacity_check(2)
-                        self.assertEqual(result["configured_limit"], 96)
-                        self.assertEqual(result["planned_additional_generation_budget"], 36)
-        self.conf.write_text('[global]\nrmds_max_checkpoint_generations=+18446744073709551615\n')
-        self.assertEqual(self.trial.capacity_check(2)["configured_limit"], (1 << 64) - 1)
-        self.conf.write_text('[global]\nrmds_max_checkpoint_generations=+' + '0' * 5000 + '96\n')
-        self.assertEqual(self.trial.capacity_check(2)["configured_limit"], 96)
-        self.assertGreater(read.call_count, 0)
-
-    def test_capacity_section_precedence_last_normalized_key_and_threshold_units(self):
-        self.review_capacity_reader()
-        self.conf.write_text('[GLOBAL]\nrmds-max-checkpoint-generations=90\n'
-                             '[MDS]\nRMDS_MAX_CHECKPOINT_GENERATIONS=96\n'
-                             '[MDS.RUST]\nrmds max checkpoint generations=100\n'
-                             'RMDS-MAX-CHECKPOINT-GENERATIONS="120" # last normalized alias\n'
-                             'rmds-checkpoint-interval="60"\nrmds checkpoint records=32\n')
-        result = self.trial.capacity_check(2)
-        self.assertEqual(result["configured_limit"], 120)
-        self.assertEqual(result["checkpoint_interval_seconds"], 60)
-        self.assertEqual(result["checkpoint_record_threshold"], 32)
-        self.assertEqual(result["planned_additional_generation_budget"], 20)
-
-    def test_capacity_rejects_daemon_invalid_suffix_units_signs_and_overflow(self):
-        read = self.review_capacity_reader()
-        for key, value in (("rmds_max_checkpoint_generations", "20KiB"),
-                           ("rmds_max_checkpoint_generations", "20 generations"),
-                           ("rmds_max_checkpoint_generations", "-20"),
-                           ("rmds_max_checkpoint_generations", "1_000"),
-                           ("rmds_max_checkpoint_generations", "١٢٠"),
-                           ("rmds_max_checkpoint_generations", str(1 << 64)),
-                           ("rmds_max_checkpoint_generations", '" 120 "'),
-                           ("rmds_checkpoint_interval", "30s"), ("rmds_checkpoint_interval", "0"),
-                           ("rmds_checkpoint_records", "16records"), ("rmds_checkpoint_records", "0")):
-            with self.subTest(key=key, value=value):
-                self.conf.write_text(f"[global]\n{key}={value}\n")
-                read.reset_mock()
-                with self.assertRaises(base.Prerequisite):
-                    self.trial.capacity_check(2)
-                read.assert_not_called()
-
-    def test_capacity_does_not_invent_configuration_lines_from_python_separators(self):
-        self.review_capacity_reader()
-        for separator in (b"\x1c", b"\r", "\u2028".encode()):
-            with self.subTest(separator=separator):
-                self.conf.write_bytes(b"[global]\nrmds_max_checkpoint_generations=20" + separator +
-                                      b"rmds_max_checkpoint_generations=96\n")
-                with self.assertRaises(base.Prerequisite):
-                    self.trial.capacity_check(2)
-
     def test_missing_required_tool_is_prerequisite_before_any_native_probe(self):
         self.patch(gate.shutil, "which", return_value=None)
         probe = self.patch(base, "cluster_state")
@@ -925,7 +782,6 @@ class ControllerTests(unittest.TestCase):
     def test_failed_or_missing_selected_assertion_cannot_write_result(self):
         self.patch(self.trial, "start_fuse")
         self.patch(self.trial, "start_contenders")
-        self.patch(self.trial, "capacity_check", return_value={})
         self.patch(self.trial, "assert_clients")
         self.patch(self.trial, "assert_locks_held")
         self.patch(self.trial, "check_target")
@@ -1057,7 +913,6 @@ class ControllerTests(unittest.TestCase):
         for method in ("start_ganesha", "capture_ganesha_evidence", "start_contenders", "assert_clients",
                        "assert_locks_held", "check_target", "start_sequential", "verify_at", "cold_compare", "finish_locks"):
             self.patch(trial, method)
-        self.patch(trial, "capacity_check", return_value={})
         self.patch(trial, "mount_nfs", return_value={"id": 3})
         helper_signal = self.patch(trial, "signal_ganesha", return_value=1)
         mds_signal = self.patch(trial, "signal_mds")
@@ -1224,7 +1079,7 @@ sys.exit(module.main())
         error, code = None, None
         with contextlib.ExitStack() as stack:
             boundaries = [patch.object(trial, "start_fuse"), patch.object(trial, "assert_clients"),
-                          patch.object(trial, "check_target"), patch.object(trial, "capacity_check", return_value={}),
+                          patch.object(trial, "check_target"),
                           patch.object(trial, "start_daemon", return_value=9001),
                           patch.object(trial, "wait_active", side_effect=lambda pid: (time.monotonic_ns(), IDENTITY,
                                                                                   {**ACTIVE, "gid": 102 + len(trial.round_results)})),

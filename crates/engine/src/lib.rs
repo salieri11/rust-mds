@@ -264,7 +264,6 @@ pub mod journal;
 pub mod metadata_txn;
 pub mod request;
 pub mod session;
-pub mod shard;
 pub mod types;
 
 pub use durability::*;

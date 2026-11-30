@@ -1,6 +1,4 @@
 //! G4 tenancy edges that go through the client request path.
-//! Shard-actor cases live in `engine::shard` tests. The live cluster check
-//! is `test_g4_cluster` in the daemon package.
 
 mod common;
 

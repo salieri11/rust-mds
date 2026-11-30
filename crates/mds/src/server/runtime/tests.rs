@@ -1,5 +1,5 @@
 //! Runtime regressions use the production engine and explicit, delayed storage
-//! callbacks. The command recorder is not native RADOS durability evidence.
+//! callbacks. The command recorder stores nothing.
 
 mod d5;
 mod d6;
@@ -61,7 +61,6 @@ struct Fixture {
     next_incarnation: u64,
     durable_keys: HashMap<u64, SessionKey>,
     events: Vec<&'static str>,
-    initial_trim: u64,
 }
 impl Fixture {
     fn new() -> Self {
@@ -80,65 +79,21 @@ impl Fixture {
         let state = Engine::new(config.clone(), crate::journal::SeedJournal::new())
             .checkpoint()
             .unwrap();
-        let owner = OwnerToken {
-            shard_epoch: 1,
-            rank: 0,
-            incarnation: 1,
-            gid: 1,
-        };
-        let rank_owner = store::RankOwner {
-            rank: 0,
-            incarnation: 1,
-            gid: 1,
-        };
         let loaded = Loaded {
-            identity: store::StoreIdentity {
-                cluster_fsid: [7; 16],
-                filesystem_id: 3,
-                metadata_pool: 6,
+            owner: OwnerToken {
+                rank: 0,
+                incarnation: 1,
+                gid: 1,
             },
-            owner,
             tail: state.covered_seq,
-            checkpoint: store::CheckpointDescriptor {
-                generation: 1,
-                covered_seq: state.covered_seq,
-                manifest_name: "fixture".into(),
-                manifest_checksum: 0,
-            },
             state,
             records: vec![],
-            sessions: store::RankSessionState {
-                control: store::SessionsInspection {
-                    required_semantics: engine::RecoverySemantics::RetainedTargets3,
-                    owner: rank_owner,
-                    writer: store::WriterIdentity {
-                        rank_owner,
-                        addresses: EntityAddrVec(vec![Peer::new(1).addr]),
-                    },
-                    predecessor: None,
-                    revision: 1,
-                    next_incarnation: 1,
-                },
-                records: vec![],
-            },
+            sessions: vec![],
             initial_range: config.ino_lease,
             barrier: 0,
         };
         let (tx, commands) = mpsc::channel(4096);
-        let server = Server::from_loaded(
-            "a".into(),
-            1,
-            1,
-            loaded,
-            config,
-            &store::Limits::default(),
-            tx,
-            1,
-            16,
-            Duration::from_secs(30),
-            false,
-        )
-        .unwrap();
+        let server = Server::from_loaded("a".into(), 1, 1, loaded, config, tx, 1).unwrap();
         let mut fixture = Self {
             server,
             sessions: SessionMap::default(),
@@ -146,7 +101,6 @@ impl Fixture {
             next_incarnation: 1,
             durable_keys: HashMap::new(),
             events: vec![],
-            initial_trim: 1,
         };
         fixture.drain();
         fixture
@@ -163,7 +117,6 @@ impl Fixture {
     }
     fn complete(&mut self, command: Command) {
         let event = match command.kind {
-            CommandKind::TrimInitial => EventKind::InitialTrimmed(self.initial_trim),
             CommandKind::Open(identity) => {
                 let key = *self.durable_keys.entry(identity.client).or_insert_with(|| {
                     let key = SessionKey {
@@ -181,17 +134,9 @@ impl Fixture {
                     cleanup_seq: None,
                 })
             }
-            CommandKind::Append { seq, body } => {
-                store::record::decode_record(&body).unwrap();
+            CommandKind::Append { first, records } => {
                 self.events.push("Commit");
-                EventKind::Committed(seq)
-            }
-            CommandKind::AppendBatch { first, bodies } => {
-                for body in &bodies {
-                    store::record::decode_record(body).unwrap();
-                }
-                self.events.push("Commit");
-                EventKind::Committed(first + bodies.len() as u64 - 1)
+                EventKind::Committed(first + records.len() as u64 - 1)
             }
             CommandKind::Closing(key) => {
                 self.events.push("Closing");
@@ -202,13 +147,6 @@ impl Fixture {
                 self.events.push("Closed");
                 EventKind::Closed { key, cleanup_seq }
             }
-            CommandKind::Checkpoint(state) => EventKind::Checkpoint(store::CheckpointDescriptor {
-                generation: 2,
-                covered_seq: state.covered_seq,
-                manifest_name: "fixture2".into(),
-                manifest_checksum: 0,
-            }),
-            CommandKind::Flush => unreachable!("image-format fixture"),
         };
         self.server
             .on_storage_event(&mut self.sessions, command.owner, command.operation, event);
@@ -292,60 +230,17 @@ impl Fixture {
             .values()
             .cloned()
             .collect();
-        let rank = store::RankOwner {
-            rank: 0,
-            incarnation: owner.incarnation,
-            gid: owner.gid,
-        };
         let loaded = Loaded {
-            identity: store::StoreIdentity {
-                cluster_fsid: [7; 16],
-                filesystem_id: 3,
-                metadata_pool: 6,
-            },
             owner,
             tail: state.covered_seq,
-            checkpoint: store::CheckpointDescriptor {
-                generation: 1,
-                covered_seq: state.covered_seq,
-                manifest_name: "restored-fixture".into(),
-                manifest_checksum: 0,
-            },
             state,
             records: vec![],
-            sessions: store::RankSessionState {
-                control: store::SessionsInspection {
-                    required_semantics: engine::RecoverySemantics::RetainedTargets3,
-                    owner: rank,
-                    writer: store::WriterIdentity {
-                        rank_owner: rank,
-                        addresses: EntityAddrVec(vec![Peer::new(1).addr]),
-                    },
-                    predecessor: None,
-                    revision: 1,
-                    next_incarnation: self.next_incarnation,
-                },
-                records: rows,
-            },
+            sessions: rows,
             initial_range: config.ino_lease,
             barrier: 9,
         };
-        self.initial_trim = loaded.tail;
         let (tx, commands) = mpsc::channel(4096);
-        self.server = Server::from_loaded(
-            "a".into(),
-            2,
-            1,
-            loaded,
-            config,
-            &store::Limits::default(),
-            tx,
-            1,
-            16,
-            Duration::from_secs(30),
-            false,
-        )
-        .unwrap();
+        self.server = Server::from_loaded("a".into(), 2, 1, loaded, config, tx, 1).unwrap();
         self.sessions = SessionMap::default();
         self.commands = commands;
         self.drain();
@@ -898,7 +793,7 @@ fn g2_r3_open_reservation_survives_stale_owner_but_releases_on_failure_or_cancel
         &mut f.sessions,
         stale_owner,
         command.operation,
-        EventKind::Failed(store::StoreError::Io),
+        EventKind::Failed(persistence::StoreError::Io),
     );
     assert_eq!(
         f.slots(),
@@ -912,7 +807,7 @@ fn g2_r3_open_reservation_survives_stale_owner_but_releases_on_failure_or_cancel
         &mut f.sessions,
         command.owner,
         command.operation,
-        EventKind::Failed(store::StoreError::Io),
+        EventKind::Failed(persistence::StoreError::Io),
     );
     assert!(f.server.fatal_error().is_some());
     assert_eq!(f.slots(), 0);
@@ -1000,7 +895,7 @@ fn g2_r4_busy_cap_does_not_hide_queued_lifecycle_completion() {
         .try_recv()
         .expect("queued lifecycle completion must start without Tick or new input");
     assert!(
-        matches!(&completion.kind, CommandKind::Append { body, .. } if store::record::decode_record(body).unwrap().completed_jobs.contains(&job.id))
+        matches!(&completion.kind, CommandKind::Append { records, .. } if records[0].completed_jobs.contains(&job.id))
     );
     f.complete(completion);
     f.drain();
@@ -1010,11 +905,10 @@ fn g2_r4_busy_cap_does_not_hide_queued_lifecycle_completion() {
     assert_eq!(f.server.engine.inode(ino).unwrap().size, 1234);
 }
 
-/// A pipelined journal keeps uncommitted records while new requests arrive.
-/// A wanted checkpoint must stop that admission so the engine drains;
-/// otherwise the WAL fills and admission pauses for good.
+/// Records that arrive while a write is in flight form one group. Its last
+/// sequence completes all of them, and only then do the replies go out.
 #[test]
-fn pipelined_admission_drains_for_a_wanted_checkpoint() {
+fn a_group_of_records_commits_and_replies_together() {
     let mut f = Fixture::unready_config(EngineConfig {
         journal_pipeline_depth: 64,
         ..EngineConfig::default()
@@ -1025,35 +919,41 @@ fn pipelined_admission_drains_for_a_wanted_checkpoint() {
     f.server.pause_data_work(false);
     let peer = Peer::new(1);
     f.open(1, &peer);
-    let mut tid = 0;
-    let mut checkpointed = false;
-    for round in 0..256 {
-        for _ in 0..2 {
-            tid += 1;
-            let mut request = proto::MClientRequest::new(tid, MdsOp::CREATE);
-            request.path = WireFilePath::new(1, format!("f{tid}"));
-            request.head.args = proto::request::OpenArgs {
-                flags: proto::open_flags::CREAT | proto::open_flags::RDWR,
-                mode: 0o644,
-                pool: 2,
-                ..Default::default()
-            }
-            .to_args();
-            f.send(1, &peer, request);
+    peer.clear();
+    let replies = |peer: &Peer| {
+        let output = peer.output.lock().unwrap();
+        output
+            .iter()
+            .filter(|raw| raw.msg_type == proto::msg_type::CLIENT_REPLY)
+            .count()
+    };
+    let names = 6;
+    for tid in 1..=names {
+        let mut request = proto::MClientRequest::new(tid, MdsOp::CREATE);
+        request.path = WireFilePath::new(1, format!("f{tid}"));
+        request.head.args = proto::request::OpenArgs {
+            flags: proto::open_flags::CREAT | proto::open_flags::RDWR,
+            mode: 0o644,
+            pool: 2,
+            ..Default::default()
         }
-        if round == 8 {
-            f.server.request_checkpoint();
-        }
-        f.server.pump(&mut f.sessions, 32);
-        if let Ok(command) = f.commands.try_recv() {
-            checkpointed = matches!(command.kind, CommandKind::Checkpoint(_));
-            f.complete(command);
-            if checkpointed {
-                break;
-            }
-        }
+        .to_args();
+        f.send(1, &peer, request);
     }
-    assert!(checkpointed, "the checkpoint never found a drained engine");
-    f.drain();
-    assert!(!f.server.has_work());
+    let mut largest = 0;
+    let mut done = 0;
+    while let Ok(command) = f.commands.try_recv() {
+        if let CommandKind::Append { records, .. } = &command.kind {
+            largest = largest.max(records.len());
+            assert_eq!(replies(&peer), done, "a reply before its commit");
+            done += records
+                .iter()
+                .filter(|r| r.completed_request.is_some())
+                .count();
+        }
+        f.complete(command);
+        f.server.pump(&mut f.sessions, 32);
+    }
+    assert!(largest > 1, "no group formed");
+    assert_eq!(replies(&peer), names as usize);
 }

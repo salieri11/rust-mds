@@ -1,12 +1,10 @@
 # `ceph-rmds` daemon
 
-Production uses `Engine<DaemonJournal>` (one root shard, one stream, `rmds.wal.0.0`),
-not `MemJournal`. G0–G4 passed on local fs `a` (2026-11-16); see `current/g0-g4-closeout.md`.
-G2 clean-restart and G3 mounted failover retain their evidence scopes. G3 follow-ups
-and `full_g3_qualified` stay in `current/g3-follow-up.md`. G5 concurrency proof passed
-(`current/g5-concurrency.md`); client steps remain one stream-0 record. G6
-multi-rank are not started. E1 promotion, nonempty D5 finalization and live upgrade
-remain deferred. QA alone owns the cluster.
+The daemon serves an existing CephFS file system **read-only**. It reads the
+Ceph format through `crates/cephfs` and has no other format. Nothing it does
+writes to a pool. It serves writes when the Ceph write path is connected
+(`current/ceph-ondisk-compat.md`). Engine records and storage commands stay in
+memory and have no encoding.
 
 ## Build and run
 
@@ -24,13 +22,9 @@ is needed. The daemon discovers it through the native FSMap subscription.
 The assigned rank must be 0. Use a finite, reachable advertised messenger
 address. Each process uses a new messenger nonce.
 
-Only monitor-confirmed `up:creating` can bootstrap a compatible empty metadata
-pool. The daemon enumerates the pool before writing the format plan.
-`up:starting` and replay require valid existing format, shard and session state.
-Missing, foreign or corrupt state fails closed. Do not recreate the filesystem
-or change its pools to test restart. The predecessor messenger addresses must
-remain available in persisted authority state. The daemon verifies blocklisting
-and publishes an Objecter epoch barrier before authority acquisition.
+`up:creating` fails closed: creating a file system is a write. Missing, foreign
+or corrupt state, client sessions of the previous MDS and a second rank fail
+closed too.
 
 ## Private configuration
 
@@ -40,59 +34,15 @@ Underscores and spaces follow the normal configuration key normalization.
 | Key | Default | Meaning |
 | --- | ---: | --- |
 | `rmds_osd_op_timeout` | 30 | Objecter actor operation timeout, seconds; must be nonzero |
-| `rmds_checkpoint_interval` | 30 | Periodic checkpoint interval, seconds; must be nonzero |
-| `rmds_checkpoint_records` | 16 | Committed records between checkpoint requests |
-| `rmds_max_record_bytes` | 1048576 | Maximum framed WAL record bytes; at most 16 MiB |
-| `rmds_max_wal_bytes` | 67108864 | Retained WAL budget; must fit at least eight maximum records |
-| `rmds_max_checkpoint_generations` | 64 | Retained immutable checkpoint generation limit; at least two |
 | `rmds_max_retry_completions` | 65536 | Positive canonical retry-completion limit; checked hard bound is count+1 |
 | `rmds_max_retry_bytes` | 67108864 | Positive raw metadata-accounting bytes; checked active bound is bytes+8388608 |
 | `mds_reconnect_timeout` | 45 | Reconnect base window R, seconds; positive, finite and representable through 2R |
-
-The journal reserves one maximum record slot before each engine step. It keeps
-one record in flight. The serialized store worker retains identical append
-arguments across unknown outcomes. It retries at most eight times before
-fail-stop. Storage callbacks carry owner and operation identities.
 
 Retry limits are startup-only. Values must contain ASCII decimal digits after
 trimming. Signs, zero, suffixes and integer/hard-bound overflow are errors, not
 defaults. Section precedence remains `[mds.<id>]`, `[mds]`, `[global]`, default.
 One EngineConfig snapshot supplies source/candidate/serving restore. The 8 MiB
 transient reserve does not increase the committed byte limit or record limit.
-
-`--upgrade-retry-targets` is an explicit startup opt-in, default false. It is not
-live-upgrade authorization. The process that completes frozen Legacy2 bootstrap
-or Preparing completion returns tagged `Failed(UpgradeRequired)`, never Loaded,
-even with the option. It stops unready through normal shutdown. A genuinely
-later monitor-assigned higher incarnation and different GID must fence all
-applicable writers and independently acquire format, WAL and sessions. The store
-coordinator owns the clean all-Closed join, immutable candidate, guarded ordered
-promotions and trim. Ready3 ordinary restart needs no option and uses today's
-pointer and Open/Closing rows, not the retained upgrade origin pointer.
-
-The shared native backend checks the live authority before each operation and
-after each await. Fencing checks nested blocklist/version/map waits too. Loaded
-publication reserves event capacity, then checks authority again. Unknown writes
-retain exact native arguments, immutable acquisition handles, logical IDs and
-worker command envelopes. Shutdown does not prove rollback.
-
-Send `SIGUSR1` to the daemon PID to request a manual checkpoint:
-
-```sh
-kill -USR1 "$RMDS_PID"
-```
-
-A checkpoint waits for a quiescent durable engine cut. The worker writes
-immutable objects, publishes the descriptor, then trims WAL keys. A client
-`REQUEST_FLUSH_MDLOG` only requests commit through the captured submitted tail.
-It does not request a checkpoint or send a synthetic acknowledgment.
-
-There is no checkpoint garbage collector. Generation exhaustion pauses ordinary
-admission and logs a diagnostic. Increase the generation limit and restart with
-the same filesystem identity and pools. If a nonquiescent workload consumes the
-WAL reserve, increase `rmds_max_wal_bytes` before restart. Do not delete control,
-checkpoint, session or WAL objects. Storage/encoding failure stops service and
-discards uncommitted output.
 
 ## Session and lifecycle ordering
 
@@ -153,7 +103,7 @@ finish fenced Closing/cleanup/Closed, `try_finish_recovery` calls structural
 `RecoveryDrain::Controls`. It does not report readiness. The owning `pump`
 reserves a fresh `RecordPermit` and executes `RecoveryControlsDrained` through
 `Engine::step`. It returns the unused permit to the journal adapter. An empty
-drain needs no WAL append, commit callback, client packet or Tick. Marker
+drain needs no append, commit callback, client packet or Tick. Marker
 execution records `GrantsReleased`; only drained work/output establishes
 `recovered`. There is no compatibility readiness override.
 If the adapter holds a permit, the marker remains pending without a checkpoint
@@ -268,7 +218,7 @@ background jobs do not add a blanket readiness hold. Pre-marker GRANT remains a
 synchronous failure; no prebuilt grant payload is held for later transmission.
 
 Marker ownership and execution are separate facts. An admitted marker sets the
-local GrantsReleased fact before its effects are consumed. It requires no WAL
+local GrantsReleased fact before its effects are consumed. It requires no record
 record in the empty case. Each surviving key has one typed final OPEN obligation.
 Earlier SNAP/committed ACK output precedes OPEN; released grants/replies follow
 it. Readiness observes actual `ClientLink::send_raw` acceptance, not enqueue.
@@ -293,7 +243,7 @@ including a previously owned input returned by an empty resume.
 
 ControlCapacity stops scheduling and output in the same owning turn. It retains
 the exact remaining control/cursor, original charge, unused permit disposition,
-queued WAL Write, unknown command envelopes and full job attempts. Diagnostics
+queued Write, unknown command envelopes and full job attempts. Diagnostics
 contain numeric limits/requirements, not payloads. Shutdown does no synthetic
 cleanup, checkpoint, trim or freeing Request. Recovery requires a reviewed
 larger-limit restart on the same filesystem/pools under normal new-owner fencing.
@@ -395,27 +345,25 @@ evidence. Nonempty finalization remains held for D5 review.
 Post-R1 results and fresh path/mode/hash manifests are in
 `current/sol-daemon.md`. Prior release evidence does not identify the correction.
 
-The persistence tests use the real store API with an atomic compound-operation
-backend. They cover fencing-before-acquisition, failed/missing/foreign startup,
-partial acquisition, durable reply timing, stale completion ownership, identical
-unknown append reconciliation, checkpoint-only restart, failure output discard,
-queued-work wakeup and retained-generation pressure. They do not prove native
-RADOS or mounted-client behavior.
+The persistence tests use a test worker that keeps everything in memory. They
+cover delayed OPEN, reply and CLOSE, a failed append, queued-work wakeup, restart
+with open or closing sessions and refused inconsistent state. They prove order.
+They prove nothing about stored bytes.
 
 The `g2_r` runtime regressions cover attachment credentials/generations, both
 peer addresses at the fencing boundary, delayed FLUSH_ACK and paused-output
 CLOSE validation, interleaved pending-OPEN capacity, and Busy-control progress
 across one-step scheduler turns. These use explicit delayed command callbacks,
-not a native RADOS durability oracle.
+not a durability oracle.
 
 The `g3_` tests use production `DaemonJournal` dispatch and tagged completions.
 They cover early retry/flush, silent attachment/replacement, map/feature races,
 mixed/v3/empty-final chunks, atomic malformed locks, unlinked-open/hard-linked
 identity, reset isolation, authoritative nested realm corrections, retained
 budgets, missing-key fencing/Closed ordering, phase permissions and the explicit
-grant/finalization barrier. One test restarts the real store worker over the
-compound-operation memory backend and inspects persisted attachment identity
-before applying its completion. Offline daemon fixtures have no monitor
+grant/finalization barrier. One test restarts the
+test worker and inspects the accepted attachment identity before applying its
+completion. Offline daemon fixtures have no monitor
 addresses. C1 regressions use authenticated loopback messengers through the real
 daemon receive path, including all-Closed/unknown v3/v5 and the separate early
 map race. C2 tests control receive times across first/duplicate finals and the

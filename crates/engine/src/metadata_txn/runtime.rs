@@ -1,4 +1,4 @@
-//! Track A3: durable admission tags and post-execute checks.
+//! Track A3: admission tags, in memory only, and post-execute checks.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -9,7 +9,7 @@ use crate::journal::{DentryUpdate, JournalRecord};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanDigest(pub u64);
 
-/// Stable hash of the write set and stream (for WAL correlation).
+/// Hash of the write set. It is never stored.
 fn hash_object(object: &ObjectRef, hasher: &mut DefaultHasher) {
     match object {
         ObjectRef::Dir(ino) => {

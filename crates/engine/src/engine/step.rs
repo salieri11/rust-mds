@@ -187,9 +187,6 @@ impl<J: Journal> Engine<J> {
             }
             return Ok(self.result_step(Vec::new(), permit));
         }
-        if self.recovery_semantics == RecoverySemantics::Legacy2 {
-            return Err(StepError::UpgradeRequired { input, permit });
-        }
         if let Some(EngineInput::Request { key, request }) = input.as_ref()
             && !self.valid_retry_identity(key.client, request)
         {

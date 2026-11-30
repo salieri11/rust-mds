@@ -615,23 +615,6 @@ fn state_4_preserves_positive_results_node_kinds_and_legacy_load_only_histories(
         done.result = 7;
         assert!(Engine::restore(config(), MemJournal::at_seq(cp.covered_seq, false), cp).is_ok());
     }
-    let mut fs = Fs::new();
-    fs.call_req(C1, node(10, "legacy"));
-    let mut cp = fs.e.checkpoint().unwrap();
-    cp.recovery_semantics = RecoverySemantics::Legacy2;
-    let done = &mut cp
-        .sessions
-        .iter_mut()
-        .find(|s| s.key.client == C1)
-        .unwrap()
-        .completed_requests[0];
-    done.op = CEPH_MDS_OP_OPEN;
-    done.reply_target_ino = None;
-    let mut e = Engine::restore(config(), MemJournal::at_seq(cp.covered_seq, false), cp).unwrap();
-    assert!(matches!(
-        e.step(Some(EngineInput::RecoveryControlsDrained), permit()),
-        Err(StepError::UpgradeRequired { .. })
-    ));
 }
 
 #[test]

@@ -1,5 +1,7 @@
 # Verification lanes
 
+> **2026-11-29: there is one format, the Ceph format.** The private `rmds.*` store, its checkpoints, its stored shard records and its options are removed (`current/ceph-ondisk-compat.md`). Only the MDS is new. The daemon serves read-only, so the live write gates below cannot pass until the Ceph write path is connected. Checkpoint budgets below no longer exist.
+
 ## Automated local gates (G0 workspace + G5-S live on fs `a`)
 
 Uses `devcluster/local-cluster.sh` and the Ceph build on the machine. Does not

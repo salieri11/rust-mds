@@ -1,5 +1,7 @@
 # Rust MDS: transaction isolation and visibility
 
+> **2026-11-29: there is one format, the Ceph format.** The private `rmds.*` store, its checkpoints, its stored shard records and its options are removed (`current/ceph-ondisk-compat.md`). Only the MDS is new. Every part of this document that stores a private object, record, checkpoint, stream or shard map is withdrawn. The wire and in-memory behavior stays.
+
 > Draft 0, 2026-10-28. Normative for the G5 metadata execution model. Companion of [D3–D5](minimum-feature-set.md#3-working-assumptions) and [the store](store.md). G1–G3 keep one root shard, one stream, full images and a scalar sequence (`store.md` sections 1–5, `persistence-contract.md`). This document does not replace that store, and it does not authorize inode-range ownership. The compatibility engine is still one [`Engine`](../crates/engine/src/lib.rs) per shard. Every entry point takes `&mut self`, and [`Txn`](../crates/engine/src/engine/mod.rs) records touched inodes and images. That shape is not this model. Do not grow the G1–G3 scalar sequence into the multi-stream WAL.
 
 ## 1. Terms

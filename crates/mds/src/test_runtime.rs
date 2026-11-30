@@ -1,15 +1,16 @@
-//! Test-only production worker/dispatch harness. It never contacts a Ceph cluster.
+//! Dispatch harness with a storage worker that keeps everything in memory. It
+//! restarts from what it accepted, encodes nothing and contacts no cluster.
 
 use crate::{
     fencing::Membership,
     persistence::*,
     server::Server,
     session::{ClientLink, SessionMap},
-    test_backend::{Fence, MemoryBackend},
 };
-use denc::{Bytes, EntityAddr, EntityAddrVec, Message, RawMessage};
-use engine::EngineConfig;
+use denc::{Bytes, EntityAddr, Message, RawMessage};
+use engine::{Engine, EngineCheckpoint, EngineConfig, JournalRecord, SessionKey};
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -74,12 +75,97 @@ pub fn send<M: Message>(
     );
 }
 
+/// What a restart finds: the base state, the accepted records and the sessions.
+#[derive(Default)]
+pub struct DiskState {
+    pub base: Option<EngineCheckpoint>,
+    pub records: Vec<(u64, JournalRecord)>,
+    pub sessions: BTreeMap<SessionKey, SessionRecord>,
+    pub appends: usize,
+    pub fail_append: bool,
+    next_incarnation: u64,
+}
+#[derive(Clone, Default)]
+pub struct Disk(pub Arc<Mutex<DiskState>>);
+impl Disk {
+    fn load(&self, owner: OwnerToken, config: &EngineConfig) -> Loaded {
+        let mut d = self.0.lock().unwrap();
+        let state = d
+            .base
+            .get_or_insert_with(|| {
+                Engine::new(config.clone(), crate::journal::SeedJournal::new())
+                    .checkpoint()
+                    .unwrap()
+            })
+            .clone();
+        Loaded {
+            owner,
+            tail: d.records.last().map_or(state.covered_seq, |r| r.0),
+            state,
+            records: d.records.clone(),
+            sessions: d.sessions.values().cloned().collect(),
+            initial_range: config.ino_lease,
+            barrier: 0,
+        }
+    }
+    fn apply(&self, kind: CommandKind) -> EventKind {
+        let mut d = self.0.lock().unwrap();
+        match kind {
+            CommandKind::Append { first, records } => {
+                if std::mem::take(&mut d.fail_append) {
+                    return EventKind::Failed(StoreError::Io);
+                }
+                let tail = d
+                    .records
+                    .last()
+                    .map_or(d.base.as_ref().unwrap().covered_seq, |r| r.0);
+                assert_eq!(first, tail + 1);
+                d.appends += 1;
+                d.records.extend((first..).zip(records));
+                EventKind::Committed(d.records.last().unwrap().0)
+            }
+            CommandKind::Open(identity) => {
+                let live = d.sessions.values().find(|r| {
+                    r.key.client == identity.client && r.lifecycle != SessionLifecycle::Closed
+                });
+                let key = match live {
+                    Some(row) => row.key,
+                    None => {
+                        d.next_incarnation += 1;
+                        SessionKey {
+                            client: identity.client,
+                            incarnation: d.next_incarnation,
+                        }
+                    }
+                };
+                let row = SessionRecord {
+                    key,
+                    identity,
+                    lifecycle: SessionLifecycle::Open,
+                    cleanup_seq: None,
+                };
+                d.sessions.insert(key, row.clone());
+                EventKind::Opened(row)
+            }
+            CommandKind::Closing(key) => {
+                d.sessions.get_mut(&key).unwrap().lifecycle = SessionLifecycle::Closing;
+                EventKind::Closing(key)
+            }
+            CommandKind::Closed { key, cleanup_seq } => {
+                let row = d.sessions.get_mut(&key).unwrap();
+                row.lifecycle = SessionLifecycle::Closed;
+                row.cleanup_seq = Some(cleanup_seq);
+                EventKind::Closed { key, cleanup_seq }
+            }
+        }
+    }
+}
+
 pub struct Worker {
     pub tx: mpsc::Sender<Command>,
     pub rx: mpsc::Receiver<Event>,
     pub authority: watch::Sender<Authority>,
     pub config: EngineConfig,
-    pub attempts: Attempts,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Worker {
@@ -88,104 +174,54 @@ impl Drop for Worker {
     }
 }
 impl Worker {
-    pub async fn load(
-        backend: MemoryBackend,
-        incarnation: u64,
-        creating: bool,
-        config: EngineConfig,
-    ) -> (Loaded, Self) {
-        // Logical fixture assignments leave one real successor for adoption.
-        // No Loaded fixture is made from the seed process.
-        if creating {
-            let mut seed = Self::launch(
-                backend.clone(),
-                incarnation * 2 - 1,
-                true,
-                true,
-                config.clone(),
-            );
-            let event = seed.event().await;
-            assert_eq!(event.owner, None);
-            assert_eq!(event.operation, 1);
-            assert!(matches!(
-                event.kind,
-                EventKind::Failed(store::StoreError::UpgradeRequired)
-            ));
-            assert!(seed.rx.recv().await.is_none());
-            let _ = (&mut seed.task).await;
-        }
-        let mut worker = Self::launch(backend, incarnation * 2, false, creating, config);
-        let event = worker.event().await;
-        let EventKind::Loaded(loaded) = event.kind else {
-            panic!("real successor worker did not load");
+    pub async fn load(disk: Disk, incarnation: u64, config: EngineConfig) -> (Loaded, Self) {
+        let mut worker = Self::launch(disk, incarnation, config);
+        let EventKind::Loaded(loaded) = worker.event().await.kind else {
+            panic!("worker did not load");
         };
-        assert_eq!(event.membership.incarnation as u64, incarnation * 2);
         (*loaded, worker)
     }
-    pub fn launch(
-        backend: MemoryBackend,
-        incarnation: u64,
-        creating: bool,
-        upgrade_retry_targets: bool,
-        config: EngineConfig,
-    ) -> Self {
+    pub fn launch(disk: Disk, incarnation: u64, config: EngineConfig) -> Self {
         let membership = Membership {
             rank: 0,
             incarnation: incarnation as i32,
             gid: incarnation,
         };
-        let (authority, rx) = watch::channel(Authority {
+        let owner = rank_owner(membership).unwrap();
+        let (authority, _) = watch::channel(Authority {
             membership: Some(membership),
-            state: if creating {
-                monc::MdsState::CREATING
-            } else {
-                monc::MdsState::REPLAY
-            },
+            state: monc::MdsState::REPLAY,
             healthy: true,
         });
-        let attempts = Attempts::default();
-        let start = Start {
-            identity: store::StoreIdentity {
-                cluster_fsid: [7; 16],
-                filesystem_id: 3,
-                metadata_pool: 6,
-            },
-            writer: store::WriterIdentity {
-                rank_owner: rank_owner(membership).unwrap(),
-                addresses: EntityAddrVec(vec![EntityAddr::new(
-                    denc::AddrType::LEGACY,
-                    "127.0.0.1:7402".parse().unwrap(),
-                    incarnation as u32,
-                )]),
-            },
-            config: config.clone(),
-            creating,
-            upgrade_retry_targets,
-            attempts: attempts.clone(),
-            failure_epoch: 0,
-            limits: store::Limits::default(),
-            operation: 1,
-            directory_objects: false,
-        };
-        let (tx, commands) = mpsc::channel(64);
-        let (events, rx_events) = mpsc::channel(64);
-        let task = tokio::spawn(worker(
-            backend.clone(),
-            start,
-            Gate {
-                rx,
-                expected: membership,
-            },
-            Fence::new(backend),
-            commands,
-            events,
-        ));
+        let (tx, mut commands) = mpsc::channel::<Command>(64);
+        let (events, rx) = mpsc::channel(64);
+        let start = config.clone();
+        let task = tokio::spawn(async move {
+            let send = async |operation, kind| {
+                let event = Event {
+                    membership,
+                    owner: Some(owner),
+                    operation,
+                    kind,
+                };
+                events.send(event).await.is_ok()
+            };
+            let loaded = disk.load(owner, &start);
+            send(1, EventKind::Loaded(Box::new(loaded))).await;
+            while let Some(command) = commands.recv().await {
+                assert_eq!(command.owner, owner);
+                let kind = disk.apply(command.kind);
+                let failed = matches!(kind, EventKind::Failed(_));
+                if !send(command.operation, kind).await || failed {
+                    return;
+                }
+            }
+        });
         Self {
             tx,
-            rx: rx_events,
+            rx,
             authority,
             config,
-            attempts,
             task,
         }
     }
@@ -196,12 +232,8 @@ impl Worker {
             1,
             loaded,
             self.config.clone(),
-            &store::Limits::default(),
             self.tx.clone(),
             1,
-            10000,
-            Duration::from_secs(3600),
-            false,
         )
         .unwrap()
     }

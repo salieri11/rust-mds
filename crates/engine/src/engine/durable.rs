@@ -61,7 +61,6 @@ impl<J: Journal> Engine<J> {
     }
     fn state_image(&self) -> EngineCheckpoint {
         EngineCheckpoint {
-            recovery_semantics: self.recovery_semantics,
             covered_seq: self.durable_seq,
             inodes: self
                 .inodes
@@ -96,7 +95,6 @@ impl<J: Journal> Engine<J> {
                 .iter()
                 .map(|(k, s)| (*k, *s))
                 .collect(),
-            stream_coverage: BTreeMap::new(),
         }
     }
     pub fn checkpoint(&self) -> Result<EngineCheckpoint, CheckpointError> {
@@ -104,9 +102,8 @@ impl<J: Journal> Engine<J> {
             return Err(CheckpointError::Failed);
         }
         // Blocking file locks are memory-only. A checkpoint may be taken while
-        // they wait; otherwise the WAL fills and admission never resumes.
-        if !self.incoming.is_empty()
-            || !self.replay_quiescent()
+        // they wait; otherwise no checkpoint can be taken.
+        if !self.replay_quiescent()
             || self.submitted_seq != self.durable_seq
             || self.journal.committed_seq() != self.durable_seq
             || self
@@ -123,7 +120,7 @@ impl<J: Journal> Engine<J> {
         journal: J,
         state: EngineCheckpoint,
     ) -> Result<Self, RestoreError> {
-        Self::validate_state(&state, config.shard)?;
+        Self::validate_state(&state)?;
         InoAllocator::new()
             .add_lease(config.ino_lease)
             .map_err(|_| RestoreError::Invalid("configuration inode lease"))?;
@@ -131,7 +128,6 @@ impl<J: Journal> Engine<J> {
         if !e.valid_retry_limits() {
             return Err(RestoreError::Capacity);
         }
-        e.recovery_semantics = state.recovery_semantics;
         e.submitted_seq = state.covered_seq;
         e.durable_seq = state.covered_seq;
         e.last_cap_id = state.last_cap_id;
@@ -172,59 +168,21 @@ impl<J: Journal> Engine<J> {
                 .unwrap_or(0),
         );
         e.rebuild_retry_refs();
-        if e.recovery_semantics == RecoverySemantics::RetainedTargets3
-            && !e.retry_charge().fits(e.config.retry_limits)
-        {
+        if !e.retry_charge().fits(e.config.retry_limits) {
             return Err(RestoreError::Capacity);
         }
         Ok(e)
     }
-    /// Export a checked clean Legacy2 load for store-controlled adoption.
-    /// This does not publish state or release either recovery gate.
-    pub fn checkpoint_for_retry_upgrade(&self) -> Result<EngineCheckpoint, RestoreError> {
-        if self.is_failed() {
-            return Err(RestoreError::Failed);
-        }
-        if self.recovery_semantics != RecoverySemantics::Legacy2
-            || !self.is_quiescent()
-            || !self.sessions.is_empty()
-            || self.submitted_seq != self.durable_seq
-            || self.journal.committed_seq() != self.durable_seq
-            || self
-                .inodes
-                .values()
-                .any(|i| i.pending != 0 || !i.holds.is_empty())
-        {
-            return Err(RestoreError::UpgradeRequired(
-                "legacy source is not a clean load",
-            ));
-        }
-        let mut state = self.state_image();
-        Self::validate_state(&state, self.config.shard)?;
-        state.recovery_semantics = RecoverySemantics::RetainedTargets3;
-        if !self.retry_charge().fits(self.config.retry_limits) {
-            return Err(RestoreError::Capacity);
-        }
-        Self::validate_state(&state, self.config.shard)?;
-        Ok(state)
-    }
-    fn validate_allocator(
-        a: &InoAllocState,
-        inodes: &BTreeSet<Ino>,
-        shard: u64,
-    ) -> Result<(), RestoreError> {
+    fn validate_allocator(a: &InoAllocState, inodes: &BTreeSet<Ino>) -> Result<(), RestoreError> {
         if a.free.windows(2).any(|w| w[0].start >= w[1].start) {
             return Err(RestoreError::Invalid("unsorted free ranges"));
         }
         if a.floor > INO_LIMIT {
             return Err(RestoreError::Invalid("allocator floor"));
         }
-        // Numbers are not ownership: a subtree of another shard may hold
-        // numbers that a different shard allocated, above this floor.
-        if shard == 0
-            && inodes
-                .iter()
-                .any(|ino| *ino != CEPH_INO_ROOT && *ino >= a.floor)
+        if inodes
+            .iter()
+            .any(|ino| *ino != CEPH_INO_ROOT && *ino >= a.floor)
         {
             return Err(RestoreError::Invalid(
                 "allocated inode beyond allocator floor",
@@ -254,10 +212,8 @@ impl<J: Journal> Engine<J> {
         }
         Ok(())
     }
-    /// Check a whole state. Shard 0 holds the file system root and every chain
-    /// ends there. In another shard a chain ends at a subtree root: a directory
-    /// whose naming dentry is in a directory of the parent shard.
-    fn validate_state(s: &EngineCheckpoint, shard: u64) -> Result<(), RestoreError> {
+    /// Check a whole state. Every chain ends at the file system root.
+    fn validate_state(s: &EngineCheckpoint) -> Result<(), RestoreError> {
         let bad = RestoreError::Invalid;
         let mut nodes = BTreeMap::new();
         for i in &s.inodes {
@@ -296,27 +252,10 @@ impl<J: Journal> Engine<J> {
                 return Err(bad("old layout"));
             }
         }
-        if shard == 0 {
-            let root = nodes.get(&CEPH_INO_ROOT).ok_or(bad("missing root"))?;
-            if !root.core.is_dir() || root.parent.is_some() || root.core.nlink != 1 {
-                return Err(bad("root"));
-            }
-        } else if nodes.contains_key(&CEPH_INO_ROOT) {
-            return Err(bad("root in another shard"));
+        let root = nodes.get(&CEPH_INO_ROOT).ok_or(bad("missing root"))?;
+        if !root.core.is_dir() || root.parent.is_some() || root.core.nlink != 1 {
+            return Err(bad("root"));
         }
-        let subtree_root = |i: &CheckpointInode| {
-            shard != 0
-                && i.core.is_dir()
-                && i.parent.as_ref().is_some_and(|(p, name)| {
-                    !nodes.contains_key(p)
-                        && (*p == CEPH_INO_ROOT || (MDS_INO_SYSTEM_BASE..INO_LIMIT).contains(p))
-                        && !name.is_empty()
-                        && !name.contains(&b'/')
-                        && name != b"."
-                        && name != b".."
-                })
-        };
-        let mut names = BTreeSet::new();
         let mut primary: BTreeMap<Ino, (Ino, Vec<u8>)> = BTreeMap::new();
         let mut remotes: BTreeMap<Ino, BTreeSet<(Ino, Vec<u8>)>> = BTreeMap::new();
         for i in &s.inodes {
@@ -348,12 +287,7 @@ impl<J: Journal> Engine<J> {
         }
         for i in &s.inodes {
             let ino = i.core.ino;
-            let boundary = subtree_root(i);
-            if boundary {
-                if primary.contains_key(&ino) || !names.insert(i.parent.clone()) {
-                    return Err(bad("subtree root linkage"));
-                }
-            } else if i.parent.as_ref() != primary.get(&ino) {
+            if i.parent.as_ref() != primary.get(&ino) {
                 return Err(bad("primary linkage"));
             }
             let remote: BTreeSet<_> = i.remote_links.iter().cloned().collect();
@@ -379,7 +313,7 @@ impl<J: Journal> Engine<J> {
                 if !ancestors.insert(n) {
                     return Err(bad("parent cycle"));
                 }
-                if n == CEPH_INO_ROOT || nodes.get(&n).is_some_and(|i| subtree_root(i)) {
+                if n == CEPH_INO_ROOT {
                     rooted = true;
                     break;
                 }
@@ -407,7 +341,7 @@ impl<J: Journal> Engine<J> {
             .copied()
             .chain(s.jobs.iter().map(|j| j.ino))
             .collect();
-        Self::validate_allocator(&s.ino_alloc, &reserved, shard)?;
+        Self::validate_allocator(&s.ino_alloc, &reserved)?;
         let mut keys = BTreeSet::new();
         let mut clients = BTreeSet::new();
         for session in &s.sessions {
@@ -426,73 +360,71 @@ impl<J: Journal> Engine<J> {
                 {
                     return Err(bad("request history"));
                 }
-                if s.recovery_semantics == RecoverySemantics::RetainedTargets3 {
-                    if r.result < 0
-                        || !matches!(
-                            r.op,
-                            CEPH_MDS_OP_CREATE
-                                | CEPH_MDS_OP_OPEN
-                                | CEPH_MDS_OP_MKNOD
-                                | CEPH_MDS_OP_MKDIR
-                                | CEPH_MDS_OP_SYMLINK
-                                | CEPH_MDS_OP_LINK
-                                | CEPH_MDS_OP_UNLINK
-                                | CEPH_MDS_OP_RMDIR
-                                | CEPH_MDS_OP_RENAME
-                                | CEPH_MDS_OP_SETATTR
-                                | CEPH_MDS_OP_SETXATTR
-                                | CEPH_MDS_OP_RMXATTR
-                        )
-                    {
-                        return Err(bad("unsupported completion outcome or operation"));
-                    }
-                    let creator = matches!(
+                if r.result < 0
+                    || !matches!(
                         r.op,
                         CEPH_MDS_OP_CREATE
+                            | CEPH_MDS_OP_OPEN
                             | CEPH_MDS_OP_MKNOD
                             | CEPH_MDS_OP_MKDIR
                             | CEPH_MDS_OP_SYMLINK
-                    );
-                    if r.created_ino
-                        .is_some_and(|ino| !creator || ino < MDS_INO_SYSTEM_BASE)
+                            | CEPH_MDS_OP_LINK
+                            | CEPH_MDS_OP_UNLINK
+                            | CEPH_MDS_OP_RMDIR
+                            | CEPH_MDS_OP_RENAME
+                            | CEPH_MDS_OP_SETATTR
+                            | CEPH_MDS_OP_SETXATTR
+                            | CEPH_MDS_OP_RMXATTR
+                    )
+                {
+                    return Err(bad("unsupported completion outcome or operation"));
+                }
+                let creator = matches!(
+                    r.op,
+                    CEPH_MDS_OP_CREATE
+                        | CEPH_MDS_OP_MKNOD
+                        | CEPH_MDS_OP_MKDIR
+                        | CEPH_MDS_OP_SYMLINK
+                );
+                if r.created_ino
+                    .is_some_and(|ino| !creator || ino < MDS_INO_SYSTEM_BASE)
+                {
+                    return Err(bad("unexpected completion creation"));
+                }
+                if r.oldest_client_tid > r.tid {
+                    return Err(bad("completion watermark"));
+                }
+                if super::retry::target_operation(r.op) {
+                    let target = r
+                        .reply_target_ino
+                        .ok_or(bad("missing retained reply target"))?;
+                    let core = &nodes
+                        .get(&target)
+                        .ok_or(bad("missing retained reply target"))?
+                        .core;
+                    let valid_kind = match r.op {
+                        CEPH_MDS_OP_CREATE | CEPH_MDS_OP_OPEN => core.is_file(),
+                        CEPH_MDS_OP_MKDIR => core.is_dir(),
+                        CEPH_MDS_OP_SYMLINK => core.is_symlink(),
+                        // MKNOD also delegates directory creation and can
+                        // create other supported node kinds.
+                        CEPH_MDS_OP_MKNOD => true,
+                        _ => false,
+                    };
+                    if !valid_kind
+                        || r.created_ino.is_some_and(|created| created != target)
+                        || (matches!(
+                            r.op,
+                            CEPH_MDS_OP_MKNOD | CEPH_MDS_OP_MKDIR | CEPH_MDS_OP_SYMLINK
+                        ) && r.created_ino != Some(target))
+                        || s.jobs.iter().any(|j| {
+                            j.ino == target && matches!(j.kind, LifecycleKind::Purge { .. })
+                        })
                     {
-                        return Err(bad("unexpected completion creation"));
+                        return Err(bad("invalid retained reply target"));
                     }
-                    if r.oldest_client_tid > r.tid {
-                        return Err(bad("completion watermark"));
-                    }
-                    if super::retry::target_operation(r.op) {
-                        let target = r
-                            .reply_target_ino
-                            .ok_or(bad("missing retained reply target"))?;
-                        let core = &nodes
-                            .get(&target)
-                            .ok_or(bad("missing retained reply target"))?
-                            .core;
-                        let valid_kind = match r.op {
-                            CEPH_MDS_OP_CREATE | CEPH_MDS_OP_OPEN => core.is_file(),
-                            CEPH_MDS_OP_MKDIR => core.is_dir(),
-                            CEPH_MDS_OP_SYMLINK => core.is_symlink(),
-                            // MKNOD also delegates directory creation and can
-                            // create other supported node kinds.
-                            CEPH_MDS_OP_MKNOD => true,
-                            _ => false,
-                        };
-                        if !valid_kind
-                            || r.created_ino.is_some_and(|created| created != target)
-                            || (matches!(
-                                r.op,
-                                CEPH_MDS_OP_MKNOD | CEPH_MDS_OP_MKDIR | CEPH_MDS_OP_SYMLINK
-                            ) && r.created_ino != Some(target))
-                            || s.jobs.iter().any(|j| {
-                                j.ino == target && matches!(j.kind, LifecycleKind::Purge { .. })
-                            })
-                        {
-                            return Err(bad("invalid retained reply target"));
-                        }
-                    } else if r.reply_target_ino.is_some() {
-                        return Err(bad("unexpected retained reply target"));
-                    }
+                } else if r.reply_target_ino.is_some() {
+                    return Err(bad("unexpected retained reply target"));
                 }
             }
             let flushes: BTreeSet<_> = session.completed_flushes.iter().copied().collect();
@@ -650,9 +582,6 @@ impl<J: Journal> Engine<J> {
         if self.is_failed() {
             return Err(RestoreError::Failed);
         }
-        if record.recovery_semantics != self.recovery_semantics {
-            return Err(RestoreError::UpgradeRequired("mixed recovery semantics"));
-        }
         let expected = self
             .durable_seq
             .checked_add(1)
@@ -701,8 +630,7 @@ impl<J: Journal> Engine<J> {
         {
             return Err(RestoreError::Invalid("duplicate retirement"));
         }
-        if self.recovery_semantics == RecoverySemantics::RetainedTargets3
-            && let Some(done) = &record.completed_request
+        if let Some(done) = &record.completed_request
             && (done.oldest_client_tid > done.tid
                 || self.sessions.get(&done.client).is_some_and(|s| {
                     s.completed_requests.contains_key(&done.tid)
@@ -737,9 +665,7 @@ impl<J: Journal> Engine<J> {
             }
         }
         for ino in &record.purged {
-            if self.recovery_semantics == RecoverySemantics::RetainedTargets3
-                && self.retains_retry_target(*ino)
-            {
+            if self.retains_retry_target(*ino) {
                 return Err(RestoreError::Invalid(
                     "purge before committed reference retirement",
                 ));
@@ -802,10 +728,8 @@ impl<J: Journal> Engine<J> {
     }
     /// Whole-image validation and retry bounds of a replayed copy.
     fn finish_replay(&self, config: &EngineConfig) -> Result<(), RestoreError> {
-        Self::validate_state(&self.state_image(), config.shard)?;
-        if self.recovery_semantics == RecoverySemantics::RetainedTargets3
-            && !self.retry_charge().fits(config.retry_limits)
-        {
+        Self::validate_state(&self.state_image())?;
+        if !self.retry_charge().fits(config.retry_limits) {
             return Err(RestoreError::Capacity);
         }
         Ok(())
@@ -838,9 +762,6 @@ impl<J: Journal> Engine<J> {
     ) -> Result<(), RestoreError> {
         if self.is_failed() {
             return Err(RestoreError::Failed);
-        }
-        if record.recovery_semantics != self.recovery_semantics {
-            return Err(RestoreError::UpgradeRequired("mixed recovery semantics"));
         }
         self.replay_gate()?;
         let mut candidate = self.replay_copy()?;

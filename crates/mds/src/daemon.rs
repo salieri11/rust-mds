@@ -25,7 +25,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::fencing::{self, ClusterFence, Eviction, Membership};
-use crate::persistence::{self, Authority};
+use crate::persistence::{self, Authority, OwnerToken};
 use crate::server::{RecoveryFence, Server, WireDispatch};
 use crate::session::{ClientLink, MAX_SESSIONS, SessionMap};
 
@@ -52,7 +52,7 @@ enum ControlEvent {
         result: Result<u32, String>,
     },
     Job {
-        owner: store::OwnerToken,
+        owner: OwnerToken,
         operation: u64,
         id: u64,
         result: Result<engine::LifecycleResult, String>,
@@ -97,26 +97,8 @@ enum Phase {
     Serving,
     Failed,
 }
-/// The store worker of one shard above 0 (subtree shards stage 1). No
-/// engine uses these streams yet; the rank holds their owner guards.
-struct ShardStream {
-    #[allow(dead_code)] // The stage 2 shard engines send commands here.
-    tx: mpsc::Sender<persistence::Command>,
-    /// Owner and tail once the worker has loaded the stream.
-    loaded: Option<(store::OwnerToken, u64)>,
-}
-
-/// What the shard workers need from the shard 0 startup.
-struct ShardStart {
-    identity: store::StoreIdentity,
-    writer: store::WriterIdentity,
-    metadata_pool: i64,
-    failure_epoch: u32,
-    membership: Membership,
-}
-
 struct JobAttempt {
-    owner: store::OwnerToken,
+    owner: OwnerToken,
     intent: engine::LifecycleIntent,
     completion: Option<Result<engine::LifecycleResult, String>>,
     operation: u64,
@@ -287,11 +269,8 @@ pub async fn run(cfg: Config) -> Result<()> {
         persistence_config: cfg.persistence.clone(),
         storage_events,
         storage_tx: None,
-        shard_start: None,
-        shard_streams: BTreeMap::new(),
         startup_operation: None,
         startup_config: None,
-        storage_attempts: persistence::Attempts::default(),
         authority,
         authority_rx,
         jobs: HashMap::new(),
@@ -316,8 +295,6 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut checkpoint_signal =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
     loop {
         let reconnect_deadline = d.server.as_ref().and_then(Server::reconnect_deadline);
         tokio::select! {
@@ -354,7 +331,6 @@ pub async fn run(cfg: Config) -> Result<()> {
             }
             _ = tick.tick() => d.on_tick(),
             _ = tokio::task::yield_now(), if d.runnable() => {}
-            _ = checkpoint_signal.recv() => { if let Some(server) = &mut d.server { server.request_checkpoint(); } }
             _ = tokio::signal::ctrl_c() => { d.shutdown().await; return Ok(()); }
             _ = sigterm.recv() => { d.shutdown().await; return Ok(()); }
         }
@@ -428,11 +404,8 @@ struct Daemon {
     persistence_config: crate::config::PersistenceConfig,
     storage_events: mpsc::Sender<persistence::Event>,
     storage_tx: Option<mpsc::Sender<persistence::Command>>,
-    shard_start: Option<ShardStart>,
-    shard_streams: BTreeMap<u64, ShardStream>,
     startup_operation: Option<u64>,
     startup_config: Option<engine::EngineConfig>,
-    storage_attempts: persistence::Attempts,
     authority: tokio::sync::watch::Sender<Authority>,
     authority_rx: tokio::sync::watch::Receiver<Authority>,
     jobs: HashMap<u64, JobAttempt>,
@@ -535,26 +508,16 @@ impl Daemon {
         if matching.len() != 1 {
             bail!("ambiguous native filesystem identity");
         }
-        let identity = store::StoreIdentity {
-            cluster_fsid: self.fsid.0,
-            filesystem_id: matching[0].0,
-            metadata_pool: map.metadata_pool,
-        };
-        let rank_owner = persistence::rank_owner(membership)?;
-        let writer = store::WriterIdentity {
-            rank_owner,
-            addresses: self.msgr.my_addrs(),
-        };
+        let owner = persistence::rank_owner(membership)?;
         let config = engine::EngineConfig {
             retry_limits: self.persistence_config.retry_limits,
             data_pools: map.data_pools.clone(),
             pool_names: BTreeMap::new(),
             mkfs_stamp: engine::Timestamp::new(denc::UTime::now().sec, denc::UTime::now().nsec),
-            max_record_bytes: self.persistence_config.limits.max_record_bytes
-                - store::framing::OVERHEAD,
+            max_record_bytes: crate::journal::MAX_RECORD_BYTES,
             journal_pipeline_depth: self.persistence_config.journal_pipeline_depth,
             metadata_txn_mode: self.persistence_config.metadata_txn_mode,
-            read_only: self.persistence_config.ceph_readonly,
+            read_only: self.persistence_config.read_only,
             ..Default::default()
         };
         self.next_operation += 1;
@@ -570,44 +533,26 @@ impl Daemon {
         );
         let (tx, rx) = mpsc::channel(16);
         self.storage_tx = Some(tx);
-        self.shard_start = Some(ShardStart {
-            identity: identity.clone(),
-            writer: writer.clone(),
-            metadata_pool: map.metadata_pool,
-            failure_epoch: map.last_failure_osd_epoch,
-            membership,
-        });
-        let backend = store::RadosBackend::new(self.objecter.clone(), map.metadata_pool);
+        let backend = crate::pool::RadosPool {
+            objecter: self.objecter.clone(),
+            pool: map.metadata_pool,
+        };
         let start = persistence::Start {
-            identity,
-            writer,
-            config,
+            owner,
             creating: self.state == MdsState::CREATING,
-            upgrade_retry_targets: self.persistence_config.upgrade_retry_targets,
-            attempts: self.storage_attempts.clone(),
             failure_epoch: map.last_failure_osd_epoch,
-            limits: self.persistence_config.limits.clone(),
             operation,
-            directory_objects: self.persistence_config.directory_objects,
         };
         let gate = persistence::Gate {
             rx: self.authority_rx.clone(),
             expected: membership,
         };
-        let fence = ClusterFence {
-            monc: self.monc.clone(),
-            objecter: self.objecter.clone(),
-        };
         let events = self.storage_events.clone();
         self.phase = Phase::Opening;
-        if self.persistence_config.ceph_readonly {
-            if map.in_.len() != 1 || map.max_mds != 1 {
-                bail!("rmds_ceph_format = readonly serves one rank only");
-            }
-            tokio::spawn(crate::cephfs_ro::worker(backend, start, gate, rx, events));
-            return Ok(());
+        if map.in_.len() != 1 || map.max_mds != 1 {
+            bail!("this daemon serves one rank only");
         }
-        tokio::spawn(persistence::worker(backend, start, gate, fence, rx, events));
+        tokio::spawn(crate::cephfs_ro::worker(backend, start, gate, rx, events));
         Ok(())
     }
 
@@ -619,9 +564,6 @@ impl Daemon {
             return Ok(());
         }
         self.refresh_authority();
-        if event.shard != 0 {
-            return self.on_shard_event(event);
-        }
         if let persistence::EventKind::Loaded(loaded) = event.kind {
             if self.startup_operation != Some(event.operation) || self.server.is_some() {
                 return Ok(());
@@ -629,10 +571,8 @@ impl Daemon {
             let map = self.mdsmap.as_ref().context("loaded without map")?;
             if loaded.owner.gid != event.membership.gid
                 || loaded.owner.incarnation != event.membership.incarnation as u64
-                || loaded.identity.cluster_fsid != self.fsid.0
-                || loaded.identity.metadata_pool != map.metadata_pool
             {
-                bail!("loaded store authority/identity mismatch");
+                bail!("loaded state has a foreign owner");
             }
             let config = self
                 .startup_config
@@ -649,12 +589,8 @@ impl Daemon {
                 map.epoch,
                 *loaded,
                 config,
-                &self.persistence_config.limits,
                 tx,
                 event.operation,
-                self.persistence_config.checkpoint_records,
-                self.persistence_config.checkpoint_interval,
-                self.persistence_config.directory_objects,
             );
             let mut server = match restored {
                 Ok(server) => server,
@@ -666,7 +602,7 @@ impl Daemon {
                 }
             };
             // Without it no data object can be purged, truncated or probed.
-            if !self.persistence_config.ceph_readonly {
+            if !self.persistence_config.read_only {
                 server.set_objecter(self.objecter.clone());
             }
             server.set_evict_channel(self.evict_tx.clone());
@@ -681,7 +617,6 @@ impl Daemon {
                 self.server.as_mut().unwrap().arm_send_fault(fault);
             }
             self.phase = Phase::Loading;
-            self.start_shard_workers();
         } else if let Some(server) = &mut self.server {
             if event.owner == Some(server.owner()) {
                 server.on_storage_event(
@@ -695,96 +630,8 @@ impl Daemon {
             && let persistence::EventKind::Failed(error) = event.kind
         {
             self.phase = Phase::Failed;
-            self.fatal_error = Some(if error == store::StoreError::UpgradeRequired {
-                "Legacy2 state requires a later monitor-assigned higher incarnation and different GID with explicit --upgrade-retry-targets; no service was started".into()
-            } else {
-                format!("persistent startup failed closed: {error}")
-            });
+            self.fatal_error = Some(format!("startup failed closed: {error}"));
             self.refresh_authority();
-        }
-        Ok(())
-    }
-
-    /// Start the workers of shards 1 and up once shard 0 has validated the
-    /// rank format. Each opens or creates its own stream.
-    fn start_shard_workers(&mut self) {
-        let Some(base) = &self.shard_start else {
-            return;
-        };
-        let config = self.startup_config.clone().unwrap_or_default();
-        for shard in 1..self.persistence_config.shards {
-            self.next_operation += 1;
-            let start = persistence::Start {
-                identity: base.identity.clone(),
-                writer: base.writer.clone(),
-                config: config.clone(),
-                creating: false,
-                upgrade_retry_targets: false,
-                attempts: persistence::Attempts::default(),
-                failure_epoch: base.failure_epoch,
-                limits: self.persistence_config.limits.clone(),
-                operation: self.next_operation,
-                directory_objects: true,
-            };
-            let gate = persistence::Gate {
-                rx: self.authority_rx.clone(),
-                expected: base.membership,
-            };
-            let fence = ClusterFence {
-                monc: self.monc.clone(),
-                objecter: self.objecter.clone(),
-            };
-            let backend = store::RadosBackend::new(self.objecter.clone(), base.metadata_pool);
-            let (tx, rx) = mpsc::channel(16);
-            self.shard_streams
-                .insert(shard, ShardStream { tx, loaded: None });
-            tokio::spawn(persistence::shard_worker(
-                backend,
-                start,
-                shard,
-                gate,
-                fence,
-                rx,
-                self.storage_events.clone(),
-            ));
-        }
-    }
-
-    /// Every shard stream above 0 is loaded.
-    fn shards_loaded(&self) -> bool {
-        self.shard_streams.values().all(|s| s.loaded.is_some())
-    }
-
-    fn on_shard_event(&mut self, event: persistence::Event) -> Result<()> {
-        let Some(stream) = self.shard_streams.get_mut(&event.shard) else {
-            return Ok(());
-        };
-        match event.kind {
-            persistence::EventKind::ShardLoaded(loaded) => {
-                if loaded.owner.gid != event.membership.gid
-                    || loaded.owner.incarnation != event.membership.incarnation as u64
-                    || stream.loaded.is_some()
-                {
-                    bail!("shard {} loaded under a foreign owner", event.shard);
-                }
-                info!(
-                    shard = event.shard,
-                    shard_epoch = loaded.owner.shard_epoch,
-                    tail = loaded.tail,
-                    inodes = loaded.state.inodes.len(),
-                    "shard stream loaded"
-                );
-                stream.loaded = Some((loaded.owner, loaded.tail));
-            }
-            persistence::EventKind::Failed(error) => {
-                self.phase = Phase::Failed;
-                self.fatal_error = Some(format!(
-                    "shard {} store worker failed closed: {error}",
-                    event.shard
-                ));
-                self.refresh_authority();
-            }
-            _ => {}
         }
         Ok(())
     }
@@ -805,12 +652,11 @@ impl Daemon {
             return Ok(());
         }
         let raw_controls = self.raw_recovery_cut_pending();
-        let shards_loaded = self.shards_loaded();
         let Some(server) = &mut self.server else {
             return Ok(());
         };
         server.set_recovery_raw_cut(raw_controls);
-        if !server.recovery_loaded() || !shards_loaded {
+        if !server.recovery_loaded() {
             return Ok(());
         }
         match self.state {
@@ -1076,7 +922,7 @@ impl Daemon {
                 }
                 self.beacon.set_want_state(map.epoch, s);
                 if s == MdsState::ACTIVE && prev != s {
-                    info!(rank = info.as_ref().map(|i| i.rank).unwrap_or(-1), fs = %map.fs_name, addr = %self.msgr.my_addrs_string(), object = %crate::shard_table::root_object(), later_shard = crate::shard_table::opens_later_shard_at_startup(self.persistence_config.shards), "active");
+                    info!(rank = info.as_ref().map(|i| i.rank).unwrap_or(-1), fs = %map.fs_name, addr = %self.msgr.my_addrs_string(), "active");
                 }
             }
         }
@@ -2071,6 +1917,7 @@ fn matches_eviction(sessions: &SessionMap, request: Eviction) -> bool {
 mod tests {
     use super::*;
     mod faults;
+    use persistence::{NewSessionRecord, SessionLifecycle, SessionRecord};
 
     async fn offline_daemon() -> (
         Daemon,
@@ -2080,7 +1927,7 @@ mod tests {
         offline_daemon_rows(Vec::new()).await
     }
     async fn offline_daemon_rows(
-        records: Vec<store::SessionRecord>,
+        records: Vec<SessionRecord>,
     ) -> (
         Daemon,
         mpsc::Receiver<Eviction>,
@@ -2091,7 +1938,7 @@ mod tests {
         (daemon, evictions, controls)
     }
     async fn offline_daemon_loading(
-        records: Vec<store::SessionRecord>,
+        records: Vec<SessionRecord>,
     ) -> (
         Daemon,
         mpsc::Receiver<Eviction>,
@@ -2145,19 +1992,10 @@ mod tests {
                 compat: monc::CompatSet::rust_mds(),
             },
         );
-        let owner = store::OwnerToken {
-            shard_epoch: 1,
+        let owner = OwnerToken {
             rank: 0,
             incarnation: 2,
             gid: 0,
-        };
-        let writer = store::WriterIdentity {
-            rank_owner: store::RankOwner {
-                rank: 0,
-                incarnation: 2,
-                gid: 0,
-            },
-            addresses: msgr.my_addrs(),
         };
         let config = engine::EngineConfig::default();
         let mut state = engine::Engine::new(config.clone(), crate::journal::SeedJournal::new())
@@ -2166,43 +2004,22 @@ mod tests {
         // Closed-row routing fixtures supply a matching checked seed receipt.
         // They exercise receive policy, not the already-tested durability chain.
         for row in &records {
-            if row.lifecycle == store::SessionLifecycle::Closed {
+            if row.lifecycle == SessionLifecycle::Closed {
                 state
                     .cleanup_receipts
                     .push((row.key, row.cleanup_seq.unwrap()));
             }
         }
-        let descriptor = store::CheckpointDescriptor {
-            generation: 1,
-            covered_seq: state.covered_seq,
-            manifest_name: "test".into(),
-            manifest_checksum: 0,
-        };
         let loaded = persistence::Loaded {
-            identity: store::StoreIdentity {
-                cluster_fsid: [0; 16],
-                filesystem_id: 1,
-                metadata_pool: 0,
-            },
             owner,
             tail: state.covered_seq,
-            checkpoint: descriptor.clone(),
             state,
             records: vec![],
-            sessions: store::RankSessionState {
-                control: store::SessionsInspection {
-                    required_semantics: engine::RecoverySemantics::RetainedTargets3,
-                    owner: writer.rank_owner,
-                    writer,
-                    predecessor: None,
-                    revision: 1,
-                    next_incarnation: 1,
-                },
-                records,
-            },
+            sessions: records,
             initial_range: config.ino_lease,
             barrier: 0,
         };
+        let covered = loaded.tail;
         let (storage_tx, mut commands) = mpsc::channel::<persistence::Command>(16);
         let (storage_events, storage_rx) = mpsc::channel(64);
         let events = storage_events.clone();
@@ -2211,23 +2028,13 @@ mod tests {
         tokio::spawn(async move {
             let mut next_key = 1;
             let mut keys = HashMap::new();
-            let mut tail = descriptor.covered_seq;
+            let mut tail = covered;
             while let Some(command) = commands.recv().await {
                 use persistence::{CommandKind as C, EventKind as E};
                 let kind = match command.kind {
-                    C::TrimInitial => E::InitialTrimmed(descriptor.covered_seq),
-                    C::Append { seq, body } => {
-                        assert_eq!(seq, tail + 1);
-                        store::record::decode_record(&body).unwrap();
-                        tail = seq;
-                        E::Committed(seq)
-                    }
-                    C::AppendBatch { first, bodies } => {
+                    C::Append { first, records } => {
                         assert_eq!(first, tail + 1);
-                        for body in &bodies {
-                            store::record::decode_record(body).unwrap();
-                        }
-                        tail = first + bodies.len() as u64 - 1;
+                        tail += records.len() as u64;
                         E::Committed(tail)
                     }
                     C::Open(identity) => {
@@ -2239,10 +2046,10 @@ mod tests {
                             next_key += 1;
                             key
                         });
-                        E::Opened(store::SessionRecord {
+                        E::Opened(SessionRecord {
                             key,
                             identity,
-                            lifecycle: store::SessionLifecycle::Open,
+                            lifecycle: SessionLifecycle::Open,
                             cleanup_seq: None,
                         })
                     }
@@ -2251,20 +2058,12 @@ mod tests {
                         keys.remove(&key.client);
                         E::Closed { key, cleanup_seq }
                     }
-                    C::Checkpoint(state) => E::Checkpoint(store::CheckpointDescriptor {
-                        generation: 2,
-                        covered_seq: state.covered_seq,
-                        manifest_name: "test2".into(),
-                        manifest_checksum: 0,
-                    }),
-                    C::Flush => unreachable!("image-format fixture"),
                 };
                 if events
                     .send(persistence::Event {
                         membership,
                         owner: Some(owner),
                         operation: command.operation,
-                        shard: 0,
                         kind,
                     })
                     .await
@@ -2274,21 +2073,13 @@ mod tests {
                 }
             }
         });
-        let persistence_config = crate::config::PersistenceConfig::default();
-        let mut server = Server::from_loaded(
-            "a".into(),
-            2,
-            1,
-            loaded,
-            config,
-            &persistence_config.limits,
-            storage_tx.clone(),
-            10000,
-            16,
-            Duration::from_secs(30),
-            false,
-        )
-        .unwrap();
+        let persistence_config = crate::config::PersistenceConfig {
+            read_only: false,
+            ..Default::default()
+        };
+        let mut server =
+            Server::from_loaded("a".into(), 2, 1, loaded, config, storage_tx.clone(), 10000)
+                .unwrap();
         server.set_objecter(objecter.clone());
         server.set_evict_channel(evict_tx.clone());
         let (authority, authority_rx) = tokio::sync::watch::channel(Authority {
@@ -2329,11 +2120,8 @@ mod tests {
             persistence_config,
             storage_events,
             storage_tx: Some(storage_tx),
-            shard_start: None,
-            shard_streams: BTreeMap::new(),
             startup_operation: Some(10000),
             startup_config: Some(engine::EngineConfig::default()),
-            storage_attempts: persistence::Attempts::default(),
             authority,
             authority_rx,
             jobs: HashMap::new(),
@@ -2379,94 +2167,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Register shard 1 without a worker, as `start_shard_workers` does.
-    fn add_shard(d: &mut Daemon) -> mpsc::Receiver<persistence::Command> {
-        let (tx, rx) = mpsc::channel(16);
-        d.shard_streams.insert(1, ShardStream { tx, loaded: None });
-        rx
-    }
-
-    fn shard_event(
-        d: &Daemon,
-        owner: store::OwnerToken,
-        kind: persistence::EventKind,
-    ) -> persistence::Event {
-        persistence::Event {
-            membership: d.membership.unwrap(),
-            owner: Some(owner),
-            operation: 1,
-            shard: 1,
-            kind,
-        }
-    }
-
-    fn shard_loaded(d: &Daemon, owner: store::OwnerToken) -> persistence::EventKind {
-        let mut state = d.server.as_ref().unwrap().checkpoint_for_test().unwrap();
-        state.inodes.clear();
-        persistence::EventKind::ShardLoaded(Box::new(persistence::ShardLoaded {
-            owner,
-            tail: 0,
-            checkpoint: store::CheckpointDescriptor::shard_objects(1, 1, 0),
-            state,
-        }))
-    }
-
-    #[tokio::test]
-    async fn the_rank_waits_for_every_shard_stream() {
-        let (mut d, _, _, _) = offline_daemon_loading(vec![]).await;
-        d.state = MdsState::REPLAY;
-        let _commands = add_shard(&mut d);
-        let before = d.beacon.want_state();
-        settle(&mut d).await;
-        // Shard 0 is ready; only shard 1 holds the phase.
-        assert!(d.server.as_ref().unwrap().recovery_loaded());
-        assert_eq!(d.phase, Phase::Loading);
-        assert_eq!(d.beacon.want_state(), before);
-
-        let owner = d.server.as_ref().unwrap().owner();
-        let kind = shard_loaded(&d, owner);
-        let event = shard_event(&d, owner, kind);
-        d.on_storage_event(event).unwrap();
-        settle(&mut d).await;
-        assert_eq!(d.phase, Phase::Reconnect);
-        assert_eq!(d.beacon.want_state(), MdsState::RECONNECT);
-    }
-
-    #[tokio::test]
-    async fn a_shard_worker_failure_stops_the_daemon() {
-        for loaded_first in [false, true] {
-            let (mut d, _, _, _) = offline_daemon_loading(vec![]).await;
-            let _commands = add_shard(&mut d);
-            let owner = d.server.as_ref().unwrap().owner();
-            if loaded_first {
-                let kind = shard_loaded(&d, owner);
-                let event = shard_event(&d, owner, kind);
-                d.on_storage_event(event).unwrap();
-                settle(&mut d).await;
-            }
-            assert!(d.check_failure().is_ok());
-            let kind = persistence::EventKind::Failed(store::StoreError::Fenced);
-            let event = shard_event(&d, owner, kind);
-            d.on_storage_event(event).unwrap();
-            assert_eq!(d.phase, Phase::Failed);
-            assert!(d.check_failure().is_err(), "the run loop must exit");
-            assert!(!d.control_allowed());
-            assert!(!d.authority_rx.borrow().healthy, "store writes must stop");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_shard_loaded_under_a_foreign_owner_is_refused() {
-        let (mut d, _, _, _) = offline_daemon_loading(vec![]).await;
-        let _commands = add_shard(&mut d);
-        let mut owner = d.server.as_ref().unwrap().owner();
-        owner.gid += 1;
-        let kind = shard_loaded(&d, owner);
-        let event = shard_event(&d, owner, kind);
-        assert!(d.on_storage_event(event).is_err());
-        assert!(!d.shards_loaded());
-    }
-
     #[tokio::test]
     async fn recovery_phase_requests_wait_for_monitor_confirmation() {
         let (mut d, _, _, _) = offline_daemon_loading(vec![]).await;
@@ -2505,14 +2205,6 @@ mod tests {
             d.beacon.set_want_state(1, state);
             d.refresh_authority();
             d.server.as_mut().unwrap().pump(&mut d.sessions, 32);
-            let event = tokio::time::timeout(
-                Duration::from_secs(2),
-                d.test_storage_rx.as_mut().unwrap().recv(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            d.on_storage_event(event).unwrap();
             assert!(!d.server.as_ref().unwrap().recovered());
             assert!(!d.server.as_ref().unwrap().recovery_structural_done());
             d.drive_phase().unwrap();
@@ -2597,7 +2289,7 @@ mod tests {
         for before_load in [false, true] {
             for version in [3, 5] {
                 let mut row = missing_row();
-                row.lifecycle = store::SessionLifecycle::Closed;
+                row.lifecycle = SessionLifecycle::Closed;
                 row.cleanup_seq = Some(1);
                 let (mut d, _, _, mut events) = offline_daemon_loading(vec![row]).await;
                 let issuer = auth::service::MonTicketIssuer::new(
@@ -2743,13 +2435,13 @@ mod tests {
         d.msgr.shutdown();
     }
 
-    fn missing_row() -> store::SessionRecord {
-        store::SessionRecord {
+    fn missing_row() -> SessionRecord {
+        SessionRecord {
             key: engine::SessionKey {
                 client: 42,
                 incarnation: 1,
             },
-            identity: store::NewSessionRecord {
+            identity: NewSessionRecord {
                 client: 42,
                 open_id: [1; 16],
                 authenticated_entity: "client.test".into(),
@@ -2774,7 +2466,7 @@ mod tests {
                 )]
                 .into(),
             },
-            lifecycle: store::SessionLifecycle::Open,
+            lifecycle: SessionLifecycle::Open,
             cleanup_seq: None,
         }
     }

@@ -1,4 +1,4 @@
-//! Directory-object store stage 2 (`design/dirstore.md` section 3).
+//! Where each image of a record lives in the namespace.
 //!
 //! Every inode image in a journal record names where its primary dentry
 //! lives after the record: `(dir, name)`, the root, or the stray set. The

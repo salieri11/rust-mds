@@ -1,5 +1,5 @@
-//! Serve an existing CephFS file system read-only (`rmds_ceph_format =
-//! readonly`, `current/ceph-ondisk-compat.md` step 3).
+//! Serve an existing CephFS file system read-only, until the Ceph write path
+//! is connected (`current/ceph-ondisk-compat.md`).
 //!
 //! Nothing here writes. [`read_op`] builds the only operations this module
 //! sends, and refuses any that is not a plain read. The worker keeps sessions
@@ -13,16 +13,19 @@ use cephfs::inode::NOSNAP;
 use cephfs::load::{Link, Namespace, Omap, Source, load};
 use cephfs::{Inode, InodeStore};
 use denc::Bytes;
-use engine::durability::{CheckpointInode, RecoverySemantics};
+use engine::durability::CheckpointInode;
 use engine::ino::InoAllocState;
 use engine::inode::{Dentry, DentryKey, InodeCore};
-use engine::{EngineCheckpoint, InoRange, SessionKey, Timestamp};
+use engine::{EngineCheckpoint, InoRange, JournalRecord, SessionKey, Timestamp};
 use osdc::ObjectOperation;
 use osdc::ops::op;
-use store::{Backend, PoolListing, SessionLifecycle, SessionRecord, StoreError};
 use tokio::sync::mpsc;
 
-use crate::persistence::{Command, CommandKind, Event, EventKind, Gate, Loaded, Start};
+use crate::persistence::{
+    Command, CommandKind, Event, EventKind, Gate, Loaded, SessionLifecycle, SessionRecord, Start,
+    StoreError,
+};
+use crate::pool::{Backend, PoolListing};
 
 /// Numbers below this are MDS-private (`MDS_INO_SYSTEM_BASE`).
 const SYSTEM_BASE: u64 = 0x1000;
@@ -266,7 +269,6 @@ pub fn checkpoint(ns: &Namespace) -> Result<EngineCheckpoint, String> {
         i.remote_links.sort();
     }
     Ok(EngineCheckpoint {
-        recovery_semantics: RecoverySemantics::RetainedTargets3,
         covered_seq: 0,
         inodes: inodes.into_values().collect(),
         // Nothing may be allocated: no free range.
@@ -280,7 +282,6 @@ pub fn checkpoint(ns: &Namespace) -> Result<EngineCheckpoint, String> {
         next_job_id: 1,
         last_cap_id: 0,
         cleanup_receipts: Vec::new(),
-        stream_coverage: Default::default(),
     })
 }
 
@@ -320,18 +321,12 @@ pub async fn worker<B: Backend + PoolListing + Sync + Send + 'static>(
     events: mpsc::Sender<Event>,
 ) {
     let membership = gate.expected;
-    let owner = store::OwnerToken {
-        shard_epoch: 1,
-        rank: start.writer.rank_owner.rank,
-        incarnation: start.writer.rank_owner.incarnation,
-        gid: start.writer.rank_owner.gid,
-    };
+    let owner = start.owner;
     let send = async |operation, owner, kind| {
         let event = Event {
             membership,
             owner,
             operation,
-            shard: 0,
             kind,
         };
         events.send(event).await.is_ok()
@@ -360,30 +355,12 @@ pub async fn worker<B: Backend + PoolListing + Sync + Send + 'static>(
             return;
         }
     };
-    let descriptor = |generation, covered_seq| store::CheckpointDescriptor {
-        generation,
-        covered_seq,
-        manifest_name: "read-only".into(),
-        manifest_checksum: 0,
-    };
     let loaded = Loaded {
-        identity: start.identity.clone(),
         owner,
         tail: 0,
-        checkpoint: descriptor(1, 0),
         state,
         records: Vec::new(),
-        sessions: store::RankSessionState {
-            control: store::SessionsInspection {
-                required_semantics: RecoverySemantics::RetainedTargets3,
-                owner: start.writer.rank_owner,
-                writer: start.writer.clone(),
-                predecessor: None,
-                revision: 1,
-                next_incarnation: 1,
-            },
-            records: Vec::new(),
-        },
+        sessions: Vec::new(),
         // Valid but never used: the allocator has no free range.
         initial_range: InoRange::new(1 << 40, 1),
         barrier: start.failure_epoch,
@@ -397,7 +374,7 @@ pub async fn worker<B: Backend + PoolListing + Sync + Send + 'static>(
     {
         return;
     }
-    let (mut tail, mut generation, mut next) = (0, 1, 1);
+    let (mut tail, mut next) = (0, 1);
     let mut open: HashMap<u64, SessionKey> = HashMap::new();
     while let Some(command) = commands.recv().await {
         if command.owner != owner {
@@ -406,9 +383,7 @@ pub async fn worker<B: Backend + PoolListing + Sync + Send + 'static>(
         let kind = match gate.wait(false).await {
             Err(e) => EventKind::Failed(e),
             Ok(()) => match command.kind {
-                CommandKind::TrimInitial => EventKind::InitialTrimmed(0),
-                CommandKind::Append { seq, body } => accept(&mut tail, seq, &[body]),
-                CommandKind::AppendBatch { first, bodies } => accept(&mut tail, first, &bodies),
+                CommandKind::Append { first, records } => accept(&mut tail, first, &records),
                 CommandKind::Open(identity) => {
                     let key = SessionKey {
                         client: identity.client,
@@ -428,10 +403,6 @@ pub async fn worker<B: Backend + PoolListing + Sync + Send + 'static>(
                     open.remove(&key.client);
                     EventKind::Closed { key, cleanup_seq }
                 }
-                CommandKind::Checkpoint(_) | CommandKind::Flush => {
-                    generation += 1;
-                    EventKind::Checkpoint(descriptor(generation, tail))
-                }
             },
         };
         let failed = matches!(kind, EventKind::Failed(_));
@@ -443,27 +414,23 @@ pub async fn worker<B: Backend + PoolListing + Sync + Send + 'static>(
 
 /// Accept session bookkeeping in memory. Any change of the file system is a
 /// bug in the layers above and stops the daemon before a client sees it.
-fn accept(tail: &mut u64, first: u64, bodies: &[Bytes]) -> EventKind {
-    if first != *tail + 1 || bodies.is_empty() {
+fn accept(tail: &mut u64, first: u64, records: &[JournalRecord]) -> EventKind {
+    if first != *tail + 1 || records.is_empty() {
         return EventKind::Failed(StoreError::Corrupt);
     }
-    for body in bodies {
-        let Ok(r) = store::record::decode_record(body) else {
-            return EventKind::Failed(StoreError::Corrupt);
-        };
+    for r in records {
         if !r.inodes.is_empty()
             || !r.dentries.is_empty()
             || !r.purged.is_empty()
             || !r.allocated.is_empty()
             || !r.lifecycle_intents.is_empty()
             || r.client_flush.is_some()
-            || r.shard_move.is_some()
         {
             tracing::error!(kind = ?r.kind, "a read-only rank produced a change");
             return EventKind::Failed(StoreError::WrongFormat);
         }
     }
-    *tail += bodies.len() as u64;
+    *tail += records.len() as u64;
     EventKind::Committed(*tail)
 }
 
@@ -738,11 +705,16 @@ mod tests {
         use engine::journal::{JournalRecord, RecordKind};
         let mut tail = 0;
         let ok = JournalRecord::new(RecordKind::Create);
-        let body = store::record::encode_record(&ok);
         assert!(matches!(
-            accept(&mut tail, 1, std::slice::from_ref(&body)),
+            accept(&mut tail, 1, std::slice::from_ref(&ok)),
             EventKind::Committed(1)
         ));
+        for first in [1, 3] {
+            assert!(matches!(
+                accept(&mut tail, first, std::slice::from_ref(&ok)),
+                EventKind::Failed(StoreError::Corrupt)
+            ));
+        }
         let core = InodeCore::new(D, FILE, 0, 0, Timestamp::ZERO);
         for change in [
             (|r, _| r.purged.push(D)) as fn(&mut JournalRecord, &InodeCore),
@@ -762,9 +734,8 @@ mod tests {
                 r.inode_locations
                     .push(engine::journal::InodeLocation::Stray);
             }
-            let bad = store::record::encode_record(&r);
             // Also behind an innocent record of the same batch.
-            for batch in [vec![bad.clone()], vec![body.clone(), bad]] {
+            for batch in [vec![r.clone()], vec![ok.clone(), r]] {
                 assert!(matches!(
                     accept(&mut tail, 2, &batch),
                     EventKind::Failed(StoreError::WrongFormat)

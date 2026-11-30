@@ -1,16 +1,6 @@
 //! Wire-free persistence and one-record execution contract.
 
-use std::collections::BTreeMap;
-
 use crate::{effects::Effect, ino::InoAllocState, inode::*, journal::*, request::*, types::*};
-
-/// Required recovery behavior, selected by the store's semantic frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u16)]
-pub enum RecoverySemantics {
-    Legacy2 = 2,
-    RetainedTargets3 = 3,
-}
 
 /// Startup-only accounting limits for durable retry histories and their targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +57,6 @@ pub enum LifecycleResult {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineCheckpoint {
-    pub recovery_semantics: RecoverySemantics,
     pub covered_seq: JournalSeq,
     pub inodes: Vec<CheckpointInode>,
     pub ino_alloc: InoAllocState,
@@ -76,18 +65,6 @@ pub struct EngineCheckpoint {
     pub next_job_id: u64,
     pub last_cap_id: u64,
     pub cleanup_receipts: Vec<(SessionKey, JournalSeq)>,
-    /// Durable sequence of each stream. Empty means stream 0 is `covered_seq`.
-    pub stream_coverage: BTreeMap<u32, u64>,
-}
-
-impl EngineCheckpoint {
-    /// Sequence `n` on `stream` covers every lower sequence of that stream.
-    pub fn stream_receipt(&self, stream: u32) -> u64 {
-        self.stream_coverage
-            .get(&stream)
-            .copied()
-            .unwrap_or(if stream == 0 { self.covered_seq } else { 0 })
-    }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckpointInode {
@@ -106,8 +83,6 @@ pub struct CheckpointSession {
 }
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RestoreError {
-    #[error("retry-target upgrade required: {0}")]
-    UpgradeRequired(&'static str),
     #[error("retry retention capacity exceeded")]
     Capacity,
     #[error("invalid recovery state: {0}")]
@@ -178,11 +153,6 @@ pub enum EngineInput {
 }
 #[derive(Debug, thiserror::Error)]
 pub enum StepError {
-    #[error("retry-target upgrade required; input and permit returned")]
-    UpgradeRequired {
-        input: Option<EngineInput>,
-        permit: Option<RecordPermit>,
-    },
     #[error("retry retention capacity exceeded; input and permit returned")]
     RetryCapacity {
         input: Option<EngineInput>,

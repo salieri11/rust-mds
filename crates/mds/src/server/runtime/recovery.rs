@@ -1031,7 +1031,7 @@ impl Server<DaemonJournal> {
         let Some(mut r) = self.runtime.take() else {
             return;
         };
-        if !r.recovery.nonempty || !r.initialized || r.execution_paused {
+        if !r.recovery.nonempty || r.execution_paused {
             self.runtime = Some(r);
             return;
         }

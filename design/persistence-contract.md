@@ -1,5 +1,7 @@
 # First durable milestone: interface contract
 
+> **2026-11-29: there is one format, the Ceph format.** The private `rmds.*` store, its checkpoints, its stored shard records and its options are removed (`current/ceph-ondisk-compat.md`). Only the MDS is new. **This document is withdrawn.** It describes the removed store. Do not implement it.
+
 Status: G0 contract, 2026-10-22, based on source at `f54d298`. These are target interfaces, not claims about implemented APIs or passing gates. This document controls G1-G3 integration. `store.md` defines object roles. `workplan.md` defines gates.
 
 G3 extensions are in [recovery-contract.md](recovery-contract.md). Independent review **ACCEPTS E2, D6 and matching wire REPLAY**; their assigned consumers may proceed. The ordinary E1 contract is independently accepted: sections 3.2–3.4 and engine/configuration joins in [current/astra-recovery-contract-review.md](../current/astra-recovery-contract-review.md), and sections 3.5–3.8 in [current/astra-retry-upgrade-review.md](../current/astra-retry-upgrade-review.md). The user selected the clean-session deployment boundary on 2026-10-25. Its original-target field, durable retention and required-semantics-3 transition extend this old-version contract only as specified there. No code or live upgrade is accepted by this decision.

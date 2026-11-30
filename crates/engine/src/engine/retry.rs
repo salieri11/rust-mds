@@ -225,12 +225,10 @@ impl<J: Journal> Engine<J> {
 
     pub(super) fn rebuild_retry_refs(&mut self) {
         self.retry_refs.clear();
-        if self.recovery_semantics == RecoverySemantics::RetainedTargets3 {
-            for s in self.sessions.values() {
-                for done in s.completed_requests.values() {
-                    if let Some(ino) = done.reply_target_ino {
-                        *self.retry_refs.entry(ino).or_default() += 1;
-                    }
+        for s in self.sessions.values() {
+            for done in s.completed_requests.values() {
+                if let Some(ino) = done.reply_target_ino {
+                    *self.retry_refs.entry(ino).or_default() += 1;
                 }
             }
         }
@@ -277,8 +275,7 @@ impl<J: Journal> Engine<J> {
         {
             self.drop_retry_ref(ino);
         }
-        if self.recovery_semantics == RecoverySemantics::RetainedTargets3
-            && done.tid >= floor
+        if done.tid >= floor
             && let Some(ino) = done.reply_target_ino
         {
             *self.retry_refs.entry(ino).or_default() += 1;

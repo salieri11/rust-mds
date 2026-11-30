@@ -579,7 +579,7 @@ impl Scheduler {
         }
     }
 
-    /// Replay one WAL body. A second call with the same id does not move `rfiles`.
+    /// Replay one record in memory. A second call with the same id does not move `rfiles`.
     pub fn replay_record(&mut self, id: TxnId, stream: u32, record: &JournalRecord) {
         let mut mutations = Vec::new();
         for dentry in &record.dentries {
