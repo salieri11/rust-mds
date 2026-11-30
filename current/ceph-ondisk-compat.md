@@ -2,11 +2,66 @@
 
 Task: "mandatory req is that rust mds must must must be fully bckw comp with existing ceph fs data. there is NO option to convert or whatever existing fs." Then: "i dont care about exisitng a or b dev clusters, you can delete all of them [...] when ALL the job is done, this mds will work seamlessly with ANY existing ceph fs cluster. this rust mds is 1:1 replacement for the exisitng mds. all existing data MUST work"
 
-Status: **Not a replacement yet.** Bit 63 is removed and pushed (178d6ac); 6b45932..375fe0a are committed, not pushed. The daemon serves a C++ file system read-only (opt-in). `crates/cephfs/src/write.rs` (uncommitted) builds journal events for create, mkdir, symlink and setattr that the C++ MDS and the Ceph tools accept. The daemon does not use it. Stage 2 of `current/subtree-shards.md` is stopped.
+Status: **Not a replacement yet.** Everything up to fe3278c is merged into `main` (a7a5c23), also in `Markuze/rust-mds`. The daemon serves a C++ file system read-only, always; the private store is removed (not committed). `crates/cephfs/src/write.rs` builds journal events for create, mkdir, symlink and setattr that the C++ MDS and the Ceph tools accept. On branch `ceph-format-writes`, not committed: link, unlink, rmdir and rename, equal to C++ events offline, **not yet replayed by a C++ MDS**; and the removal of an unused function in `crates/engine/src/engine/durable.rs`. The daemon does not use it. Stage 2 of `current/subtree-shards.md` is stopped.
 
 Requirement, as read from the task: a 1:1 replacement. The Rust MDS reads and writes the Ceph format. A C++ takeover afterwards is not required (decision below). Every existing tool works unchanged. No conversion, no private object and no private compat bit.
 
 Deployment (Igor, 2026-11-29): "we dont supoprt mixed cluister where some ranks are rust and some c++. wjen new rust mds are dep;loyed (using fs fail), i just want the cluster to start back as usual." So: `ceph fs fail`, deploy Rust on every rank, start. D17 therefore does not conflict. Rust must start from the state `fs fail` leaves: unflushed journals on every rank, open client sessions, and possibly unfinished multi-rank operations. Rollback (Igor, 2026-11-29): "No, Rust only". Going back to C++ after Rust has run is not required. This does not allow a private format: conversion of an existing file system stays ruled out, so Rust keeps reading and writing the Ceph format in place. C++ and the Ceph tools stay useful as test oracles on dev clusters. C++ is the reference only. Scope (Igor, 2026-11-29): "all existing tools mus keep workinbg, we build ONLY NEW MDS, not the whole cephfs. again, we just want to replace the MDS. all other tools should work as before. all data must be compatible with no changes with new mds". So no on-disk state, command, report or message that another program uses may be dropped or changed. An earlier version of this paragraph allowed skipping some; that is withdrawn.
+
+## Phase 1 boundary (Igor, 2026-11-29)
+
+"our first target is running extensive concurrent rust-mds stress test, but what you wrote is correct as well. your output is the mandatory requirement, and what i am asking is the first phase boundary". The 1:1 replacement is the mandatory requirement for the whole work. Phase 1 ends with the stress test. Earlier words for it are in `current/subtree-shards.md` and `current/single-rank-scaling.md`: one rank, a big file system, highly parallel, significant improvement against the C++ MDS, no global MDS lock, operations that do not overlap run in parallel and scale with the cores.
+
+Nothing in the data format changes (Igor, 2026-11-29): "forget any other formats. we dont change ANYTHING in data format. only new mds". Where C++ behavior decides what is stored, Rust does the same. There is one format (Igor, 2026-11-29): "there are NO second format. didnt we say that it MUST be same format as ceph". The stress test runs on the Ceph format. The `rmds.*` store in the tree is an error to remove, not an option: no new work, test or measurement uses it. Do not offer it as a choice. Order:
+
+1. Live proof of link, unlink, rmdir, rename.
+2. The other events a workload needs: sessions and completed requests, inode preallocation, open, cap updates (size, times), truncate, segments, subtree maps, the journal header.
+3. Finish a write without a C++ MDS: directory commit, tables, backtraces, stray purge, trimming.
+4. Connect the daemon, read-write, one rank. (The `rmds.*` store is already removed, see below.)
+5. Parallel execution of operations on different directories, with one journal.
+6. The stress test against the C++ MDS on the same cluster.
+
+The phase 1 stress test starts on a new file system with empty pools, and everything it writes is in the Ceph format (Igor, 2026-11-29). Existing data is the mandatory requirement after it, not an input of this test. The C++ MDS and the Ceph tools then read what Rust wrote, as the check of the format. So phase 1 needs `up:creating` in the Ceph format: the new MDS writes the first objects (`MDSRank::boot_create`, `MDCache::create_empty_hierarchy`, `create_mydir_hierarchy`). Phase 1 does not need: snapshots, fragments that are already on disk, old encodings, journals or sessions that a C++ MDS left, more than one rank. Directories split as in C++ (`mds_bal_split_size`, 10,000 entries).
+
+Facts for the design of 5. The writer sends statistics to the root in every event, so any two operations overlap at the root. C++ delays this (`mds_dirstat_min_interval`, dirty scatterlocks); parallel execution needs the same delay. A create takes an inode from the global table; C++ preallocates ranges for each session. Every event repeats the whole path (5.9 KB an event in one probe); C++ omits inodes it journaled since the last subtree map. Measured before, on the private store or C++ fs `b`, mixed conditions: C++ 3,996 operations/s, Rust 2,651 (64 workers). Not fixed by the boundary yet: the improvement that counts as a pass, the size of the file system, the number of clients, and if a crash during the run is part of it (`current/serious-overlap-stress.md` excludes it).
+
+## Terms and the journal plan (Igor, 2026-11-29)
+
+Igor: "lets keel the terminology: ceph format === one journalk per rank, not journal per shard. we want to keep it and to be backw compat 100%, i accept slower startup and recovery for now, but the normal mds must be much faster. we must plan ahead a chance that one journal can limit the speed, we need to think how to solve it if it happens (e.g. support only first time startup with old ceph format, convert to new format when loading/runninng). from this moment we can have journal per shard (in this case we need to solve the problem of shard split ???)".
+
+Decided: Ceph format, one journal per rank, 100% backward compatible. Startup and recovery may be slower. Normal operation must be much faster than C++. Terms: a **rank** owns one journal. A **shard** is a subtree that is locked and executed on its own, in memory only. Conversion is an idea for the case that one journal is the limit. It is not decided, and it conflicts with "no conversion" and "all tools keep working".
+
+Facts (read in C++ 1fa8ac2e0c1, measured in dumps crash1, crash2, fail):
+- Event size with framing: create 1,976 to 1,995 B, cap update 1,983 to 2,155 B, mkdir 2.3 KB, setattr 2.3 KB, link 2.6 to 3.0 KB, rename 2.9 to 5.1 KB, unlink 4.0 KB. Mean of all EUpdate 2.0 KB (crash1, fail) and 2.4 KB (crash2). Our writer: 5.9 KB in one probe.
+- The C++ baseline of 3,996 operations/s is about 8 MB/s of journal.
+- Ordered by the format: the position in the journal; `inotablev` and `sessionmapv` (replay checks them); versions within one directory. Not ordered: encoding.
+- Several journal writes may be in flight (`Journaler::pending_safe`). The journal is written object by object (4 MB), so one PG at a time. Striping is not usable: `JournalScanner` computes the object from `object_size` alone.
+- C++ replies before the journal write (`mds_early_reply`, default true), except for some operations. Rust sends safe replies only.
+
+Plan, in this order:
+1. One journal, made efficient: encode in the worker threads, a short ordered step (position, table versions), group commit, several writes in flight, C++ event size, delayed statistics. Decide on early replies with measurements.
+2. If one journal is measured to be the limit: several ranks, one process for each rank, as in Ceph. Igor asked what one process for several ranks gains: almost nothing (the journals are the same, the OS shares the cores already, a two-rank operation still waits for journal writes), and it costs fault isolation and monitor identities. Rejected. Ranks are Ceph format: 256 ranks, journal `200+rank`, own inode table, session map and strays for each rank. Needed anyway for existing multi-rank file systems. Shard split across journals is the C++ subtree export (`EImportStart`, `EExport`, `EImportFinish`); rename and link across ranks is `EPeerUpdate` prepare, commit, rollback. One directory can be spread over ranks by its fragments.
+3. Private journals with conversion: only if 2 fails and Igor changes the rule. Then a split, its crash recovery and the replay order between journals have to be invented, and the journal tools stop working.
+
+Rules for the design now, so that 2 needs no rewrite: every directory knows its rank; a commit is (rank, position); no counter or order across ranks; an operation on two ranks is a separate path; splitting a shard in memory never writes anything. The stress test must report: journal MB/s, time in the ordered step, time waiting for the journal, CPU use.
+
+## No tuning parameters, and directory fragments (Igor, 2026-11-29)
+
+Igor: "one more rule: we dont want tons of user parameters for cache management, sharding, pinning, load balancer etc. we must create intelligent mds that know what is the best config. it shoiuld export shards if needed, split them, etc. btw, do we need dirfrag with this approach?"
+
+Rule: no new user parameter for tuning. The MDS measures and decides: cache size and eviction, caps recall, journal batch and write count, shard split and merge, fragment split and merge, export between ranks. C++ has 204 `mds_*` options (26 `mds_bal_*`, 12 `mds_cache*`, 13 `mds_log*`).
+
+What stays is not tuning: limits and orders that a user or a tool gives in existing Ceph ways. `mds_cache_memory_limit` (cephadm autotune reads it) is a limit. `max_mds` is owned by the monitor and limits the number of ranks. Pins (`ceph.dir.pin`, ephemeral pins) are stored in the inode and are orders. Other C++ options are accepted and ignored. Today's `rmds_journal_pipeline`, `rmds_metadata_txn`, `rmds_max_retry_*`, `rmds_osd_op_timeout` become internal. A self-tuning decision needs hysteresis, a rate limit and a log line that says why.
+
+Directory fragments: needed, as the on-disk unit only. (1) Existing directories are fragmented. (2) One fragment is one RADOS object: C++ refuses new names at 100,000 entries in a fragment, the OSD warns at 200,000 keys. (3) Fragments commit to different objects in parallel. (4) A fragment is the smallest part of a directory that another rank can own. They are not the unit of locking: names in one directory are locked one by one in memory. So Rust splits by size as C++ does (10,000, merge below 50) and needs no split by load in one rank. A split is journaled (`EFragment` prepare, commit, rollback, finish). D5 (one frag per directory) is withdrawn.
+
+## Proposal: no shard objects, one lock tree (2026-11-29, not decided)
+
+Igor: "but does the double "sharding", once by shard then by dirfrag will makje it more complex". Yes, if both exist. Proposal: remove the shard as an object. The directory tree is the lock tree: a directory lock with intention modes (IS, IX, S, X) and a lock for each name. X on a directory locks its subtree (rename of a directory, export, fragment split). That is the subtree lock. Nothing is split or merged in memory, so no shard parameters exist. Threads take any request. The fragment is hidden in the directory: `fragtree(hash(name))` gives the object of a name. The unit that moves between ranks is the subtree of C++.
+
+The ordered step also covers the fragment: each event stores the whole `fnode` (counts, times, version) after the change, and the dentry takes the next version of the fragment. So events of one fragment are ordered among each other, but only for that step, not for the whole operation.
+
+Risk to solve: intention locks on `/` and other upper directories are touched by every operation. Path walks need to read without writing shared memory (versions or epochs), checked again before the commit.
 
 ## Decisions that conflict
 
@@ -60,7 +115,7 @@ The 98 names come from `get_command_descriptions` of 22.0.0-1051 and differ betw
 4. Write the format: journal first, then directory commit, tables, backtraces. Proof: C++ MDS takes over, `cephfs-journal-tool`, `cephfs-data-scan`, scrub.
 5. Deployment test: `fs fail` under load with clients mounted, Rust on every rank, clients continue, with crashes.
 6. Tools: `ceph tell`, admin socket, mgr reports, scrub and damage, each compared with the C++ MDS. First: answer every unknown command with an error instead of no reply.
-7. Remove the `rmds.*` store. Redesign multi-core around one journal per rank.
+7. Redesign multi-core around one journal per rank. (The `rmds.*` store goes earlier, when the daemon writes the Ceph format: phase 1, item 4.)
 
 ## Evidence for directory objects (2026-11-29)
 
@@ -119,9 +174,50 @@ The six `ceph-dencoder` test failures recorded before were a missing library pat
 
 Not covered for directory objects: a dentry deleted under a snapshot, fragmented directories, inline data, fscrypt, charmap with content, remote links with an alternate name, old `I` and `L` markers, layouts in the old encoding outside the corpus, multi-rank. Xattrs in C++ `ceph.*` vxattrs (quota, layout) are decoded but were not compared through the mount. ctime, atime and btime were not compared through the mount; byte identity covers them.
 
+## Link, unlink, rmdir and rename, offline (2026-11-29)
+
+- `Writer::link`, `unlink`, `rmdir`, `rename`, after `Server::_link_local`, `_unlink_local`, `_rename_prepare` and `MDCache::predirty_journal_parents`. Create uses the same statistics code now: pending statistics, which C++ leaves in every stray directory of fs `b`, are accounted and no longer refused.
+- Oracle: `examples/compare_events.rs` takes each C++ event in a dump, loads the state before it, does the same operation in Rust and compares the inode with its dentry, the removed and remote names, the directory header with its version, and `renamed_dirino`. The dumps of the three earlier crash and `fs fail` runs: 43 link, 45 unlink, 6 unlink of a hard link, 15 rmdir, 202 rename to another directory, 11 rename over a name, and the directory of 450 creates. 0 differences.
+- Not in those dumps, so unit tests only: rename of and over hard links, realms without snapshots (quota), subvolumes, removed snapshots, rename of a directory to another directory. Upper directories are not compared, as C++ delays their statistics.
+- `tests/test_write.rs`: 13 tests. Random operations against a model of names: every count recomputed and a reload equal after every event. 48 mutants of the writer: each one fails the comparison or a unit test.
+- Changed: `old_inodes` no longer refuse an inode, they are kept. Only a live snapshot refuses. C++ keeps `old_inodes` on the root of fs `b` with no snapshot there.
+- Refused: live snapshots on the path, hard links older than a live snapshot, fragmented directories, names with an alternate name, names in the stray directories. Caller's task: access, size limits, quotas, client requests and caps.
+- Workspace: 900 passed, 1 failed (`test_g4_cluster`, known), before the last two unit tests. `cephfs` with the object corpus and strict Clippy pass. Format check passes.
+- Prepared, **not run, needs approval**: `/var/tmp/ceph-format-tools-20261129/links`. `live1.sh <tag>`: the C++ MDS does the missing cases in a new directory, is killed with SIGKILL, and its journal is dumped for the comparison. `live2.sh <tag>`: Rust events are appended with no MDS running, after a pool export; then journal tool, C++ replay, listing, contents, purge of removed data, scrub.
+
+## Format audit (Igor asked to be sure there is no new format, 2026-11-29)
+
+Result: **the repository contains a private format**, and the new code `crates/cephfs` does not.
+
+- Private: the whole of `crates/store` (12,548 lines, objects `rmds.*`, magic `RMDSWAL`, own schema) and its use in `crates/mds` (read-write mode is the default and has no other store). Also the shard records of `crates/engine`. The daemon on fs `a` is an older binary that still reports bit 63 to the monitor, and the map of fs `a` holds it. Current code does not have the bit. fs `b` has no private object.
+- `crates/cephfs`: names only Ceph objects. Versions equal `ENCODE_START` of the C++ source for every type.
+- Byte check: the C++ code decoded and encoded again 1,894 Rust events and 3,870 parts (fullbit, inode, fnode, remote, null, realm): all identical. Controls (a newer version, one invented byte) are never identical. A check of whole events alone proves little: C++ keeps the dentries of a directory as opaque bytes.
+- Deviations found in our create and setattr, and fixed (some were merged with fe3278c): `inode_t` was written in version 19, Ceph 20.2 writes 20 with `optmetadata`; the rctime of a new inode was not zero; a new file had no `DIRTYPOOL`, so its data object would get no `layout`; setattr did not touch rctime and the parents, nor remove setuid and setgid for a new owner; extended attributes were in the setattr event, now `setxattr`. A new inode equals C++ in every field except `client_ranges`.
+- Same format, but not the choice of C++ yet: every event repeats the whole path and the base inode; statistics go to the root at once; upper directories are marked dirty; the stray directory does not rotate by segment; no client request, session or preallocated inode in the event.
+- setattr and setxattr follow the C++ source; no dump has such an event to compare.
+- Workspace: 904 passed, 1 failed (`test_g4_cluster`, known; it expects the private store).
+
+Design direction (Igor): "we only implement new rust mds, with high concurrency and subtree based locks". The subtree locks live in memory only.
+
 Other facts: without bit 63, the monitor no longer promotes a new binary into fs `a`, whose map holds the bit. The daemon running on fs `a` is the old binary. Until step 3, a Rust standby promoted into an existing file system stops with `MissingState`; a C++ standby can still take over.
 
-Next: unlink, rmdir, rename and link events, each proven the same way. Then directory commit, tables, backtraces and trimming, so that no C++ MDS is needed to finish a write. Then connect the engine.
+## Removal of the private store (approved by Igor, 2026-11-29)
+
+"Yes, remove it". Committed on 2026-11-30. Copy of the work from before: `/var/tmp/rust-mds-before-store-removal-20261129`.
+
+- Deleted: `crates/store` (26 files), `engine/src/shard.rs`, `mds/src/shard_table.rs`, `mds/src/persistence/{e1,fault}_tests.rs`, `test_shard_restore.rs`, `test_g4_cluster.rs`.
+- Engine: no stored shard records, no `Legacy2` upgrade, no shard id, no `stream_coverage`. Records are values in memory.
+- Daemon: `persistence.rs` is only the channel between server and worker, without encoding. `pool.rs` reads the metadata pool. `cephfs_ro` is the only worker. No checkpoint, flush, trim, WAL budget, shard stream, SIGUSR1 or upgrade option. The daemon is always read-only; options of the store are ignored.
+- Consequences: no write path until the Ceph one is connected. Closing sessions were fenced by the store at load; the Ceph session load must do that. New builds refuse fs `a`; its data is untouched.
+- Scripts: private checks removed from `g3_trial.py` and the G3 and G5 tests. `local-cluster-rmds.sh` defaults to `target-g4/debug/ceph-rmds`, an OLD binary that still writes the private format. Nine old binaries are in `target*`. Not deleted.
+- Documents: the store designs carry a withdrawn notice; AGENTS, HANDOVER, README and the daemon README are corrected.
+- Evidence: 762 passed, 0 failed, 2 ignored. `strings` of the release binary: 0 private names (old binaries: 21 to 33). No byte encoder and no file writer in `engine` and in the daemon except tests. Mutants of the touched rules: 13 of 15 killed. The other two survive: a Closing session blocks the end of recovery; a standby never starts storage. Both also survived the tests of the old code, so no check was lost there.
+- Deleted tests had been the only check of some rules that stay. Re-added: group commit, sequence gap, parent/dentry agreement, allocator floor, purge of a retained target.
+- Not a format, and left: `engine/src/concurrent.rs` models two journal streams in memory. Ceph has one journal per rank. `README.md` (the proposal) also says "sharded journaling". Igor decides.
+
+Incident: the mutant builds filled `/` (17:00 to 17:12) and the dev cluster's `mon.a` died at 17:12:46. OSD, mgr, `mds.cpp` and the old `ceph-rmds` kept running. Build output moved to `target-scratch-20261129` (git-ignored, 11 GB). Copy of the monitor directory: `target-scratch-20261129/mon-copy`. Cause in the log: RocksDB "No space left on device", `ceph_abort_msg("failed to write to db")`. Restarted 17:58 on approval with the unchanged database: quorum, 32 PGs active+clean, FSMap still e793, both MDS up:active with the same gids, `/mnt/cppfs` lists 59,026 entries. Builds must go to `/mnt/igor`, never `/tmp`.
+
+Next: adapt the live scripts to a new fs `c` and ask Igor before running them. Then the phase 1 order above.
 
 Log:
 - [2026-11-29] Audit. Requirement clarified as 1:1 for any cluster. Codec crate for directory objects. Bit 63 removed. `/compat` (19 entries plus 300 files, one snapshot) was added to fs `b` as test data. A step that deletes a file under a snapshot was blocked by a safety check and was not run.
@@ -131,4 +227,14 @@ Log:
 - [2026-11-29] Deployment model set by Igor (`fs fail`, all Rust). Sessions and inode table read and replayed; equal to C++ after a real `fs fail`.
 - [2026-11-29] Rollback to C++ is not required (Igor). The Ceph format stays.
 - [2026-11-29] Scope: replace the MDS only, every other tool works as before. Tool interface measured: 98 commands against 0.
-- [2026-11-29] Lockout fix pushed to the feature branch on request (178d6ac). `origin/main` (5e3a03a) still has the bit. First Rust-written journal events accepted by C++, the journal tool and scrub.
+- [2026-11-29] Lockout fix pushed to the feature branch on request (178d6ac). `origin/main` (5e3a03a) still had the bit; a7a5c23 does not. First Rust-written journal events accepted by C++, the journal tool and scrub.
+- [2026-11-29] Link, unlink, rmdir and rename events. Equal to the C++ events of the earlier dumps. Live proof prepared, waits for approval.
+- [2026-11-29] Phase 1 boundary set by Igor: an extensive concurrent stress test of the Rust MDS.
+- [2026-11-29] Igor: no second format. Removal of the `rmds.*` store moved to the step that connects the daemon.
+- [2026-11-29] Igor: the stress test starts on a new cluster and writes new data in the Ceph format. Phase 1 order follows that.
+- [2026-11-29] Format audit. Five deviations in create and setattr found and fixed. Private store listed for removal, waits for approval.
+- [2026-11-29] Private store removed from the tree, on approval. 762 tests pass. The disk filled during the checks and `mon.a` of the dev cluster died.
+- [2026-11-29 17:58] `mon.a` restarted on approval. No loss found.
+- [2026-11-29] Terms fixed by Igor: Ceph format is one journal per rank, 100% backward compatible, slower startup accepted. Journal plan written. Conversion not decided.
+- [2026-11-29] Rule by Igor: no tuning parameters, the MDS decides itself. Directory fragments stay as the on-disk unit.
+- [2026-11-30] Committed and pushed to `ceph-format-writes` on request, in four commits. Final tree: 762 passed, 0 failed, 2 ignored. Before the removal commits: 904 passed, 1 failed (`test_g4_cluster`, known). `scripts/ci-offline.sh` fails, as on a7a5c23: Clippy with `-D warnings`, and `unittest discover`, where one module forbids child processes for all the others. No new failing test.
