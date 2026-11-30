@@ -40,20 +40,9 @@ impl<J: Journal> Engine<J> {
                 if *max_size >= bound && *inode_version == core.version
                     && *truncate_seq == core.truncate_seq)
     }
-    pub(super) fn writer_range_is_covered(&self, ino: Ino, client: ClientId) -> bool {
-        let Some(i) = self.inodes.get(&ino) else {
-            return true;
-        };
-        let Some(bound) = i.core.client_ranges.get(&client) else {
-            return true;
-        };
-        self.jobs
-            .values()
-            .any(|job| Self::recovery_covers_range(&i.core, *bound, job))
-    }
     /// First inode, in inode order, whose writer bound for `client` has no
-    /// covering recovery job. The result equals a `writer_range_is_covered`
-    /// scan. This form reads the job table one time, not one time per inode.
+    /// covering recovery job. It reads the job table one time, not one time
+    /// per inode.
     pub(super) fn first_uncovered_writer_range(&self, client: ClientId) -> Option<Ino> {
         let mut recovery = BTreeMap::<Ino, Vec<&LifecycleIntent>>::new();
         for job in self.jobs.values() {
