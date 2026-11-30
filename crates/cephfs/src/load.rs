@@ -38,6 +38,8 @@ pub enum Error {
     /// Valid data that this loader cannot handle yet.
     Unsupported(String),
     Io(String),
+    /// The request is not allowed: a POSIX error number, for the client.
+    Errno(i32),
 }
 
 impl std::fmt::Display for Error {

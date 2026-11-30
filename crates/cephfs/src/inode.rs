@@ -247,16 +247,15 @@ pub struct Inode {
     pub struct_v: u8,
 }
 
+/// `optional_metadata` without an entry: version 1, compat 1, an empty map.
+const NO_OPTMETADATA: Bytes = Bytes::from_static(&[1, 1, 4, 0, 0, 0, 0, 0, 0, 0]);
+
 /// `CEPH_INLINE_NONE`.
 const INLINE_NONE: u64 = u64::MAX;
 
 impl Inode {
     /// A new inode (`Server::prepare_new_inode`).
     pub fn empty(ino: u64, layout: Layout, stamp: UTime) -> Self {
-        let nest = NestInfo {
-            rctime: stamp,
-            ..NestInfo::default()
-        };
         Inode {
             ino,
             rdev: 0,
@@ -277,8 +276,9 @@ impl Inode {
             time_warp_seq: 0,
             client_ranges: Vec::new(),
             dirstat: FragInfo::default(),
-            rstat: nest.clone(),
-            accounted_rstat: nest,
+            // C++ leaves the rctime of a new inode at zero.
+            rstat: NestInfo::default(),
+            accounted_rstat: NestInfo::default(),
             version: 1,
             file_data_version: 0,
             xattr_version: 1,
@@ -300,8 +300,8 @@ impl Inode {
             fscrypt_auth: Vec::new(),
             fscrypt_file: Vec::new(),
             fscrypt_last_block: Vec::new(),
-            tail: Bytes::new(),
-            struct_v: 19,
+            tail: NO_OPTMETADATA,
+            struct_v: 20,
         }
     }
 
@@ -401,7 +401,7 @@ impl Decode for Inode {
                 fscrypt_auth: Vec::new(),
                 fscrypt_file: Vec::new(),
                 fscrypt_last_block: Vec::new(),
-                tail: Bytes::new(),
+                tail: NO_OPTMETADATA,
                 struct_v: v,
             };
             if v >= 2 {
@@ -458,16 +458,18 @@ impl Decode for Inode {
             if v >= 20 {
                 i.tail = b.copy_to_bytes(b.remaining());
             }
+            // The C++ MDS writes an older inode back in its own version.
+            i.struct_v = v.max(20);
             Ok(i)
         })
     }
 }
 
 impl Encode for Inode {
-    /// Version 19, which every reader of version 20 accepts, unless the value
-    /// came from version 20 or later: then that version with its tail.
+    /// Version 20, as Ceph 20.2 writes it. A value from a newer version keeps
+    /// that version with its tail.
     fn encode(&self, buf: &mut BytesMut, f: u64) {
-        encode_versioned(buf, self.struct_v.max(19), 6, |b| {
+        encode_versioned(buf, self.struct_v.max(20), 6, |b| {
             self.ino.encode(b, f);
             self.rdev.encode(b, f);
             self.ctime.encode(b, f);

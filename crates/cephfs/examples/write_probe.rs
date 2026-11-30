@@ -92,9 +92,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     sec: 1_600_000_000 + i,
                     nsec: 9,
                 }),
-                xattrs: vec![(b"user.rust".to_vec(), format!("v{i}").into_bytes())],
             };
             add(w.setattr(f, &a, who().stamp)?);
+            let v = format!("v{i}").into_bytes();
+            add(w.setxattr(f, b"user.rust", &v, who().stamp)?);
         }
     }
     let (_, b) = w.create(d, b"link", 0o120777, b"sub/f1", &layout, who())?;
